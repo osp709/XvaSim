@@ -9,11 +9,11 @@ Living status used by human and AI contributors to keep the project's progress v
 | Branch | `main` (in sync with `origin/main`) |
 | Package version | 0.1.0 |
 | Python | 3.14 (repo requires `>=3.14`) |
-| Tests | 305 passing (pytest), dual-runner compatible (unittest) |
-| Coverage | 97.1% (floor: 95.0%) |
+| Tests | 396 passing (pytest), dual-runner compatible (unittest) |
+| Coverage | 97.2% (floor: 95.0%) |
 | Ruff lint | clean |
 | Pyrefly type check | clean (0 errors) |
-| Last audit | 2026-09-11 |
+| Last audit | 2026-09-12 |
 
 ## Status Legend
 
@@ -38,6 +38,9 @@ Living status used by human and AI contributors to keep the project's progress v
 - **XVA suite expansion** — `compute_dva`, `compute_fva`, `compute_kva`, `compute_mva`, `compute_total_xva` plus ENE/FE exposure profile keys; FVA decomposed into symmetric FCA/FBA legs.
 - **Portfolio & Exposure layer** — `Trade` protocol, `FXForwardTrade`, `FXEuropeanOptionTrade`, `MarketSimulation`, `Portfolio` (netting set), `compute_portfolio_exposure`, `compute_portfolio_xva`; `TwoCurrencyFXModel` gains `domestic_discount_factor`/`foreign_discount_factor`; `FXModel` abstract contract updated.
 - **Autodiff Greeks layer** — dependency-free NumPy forward-mode AD engine (`Dual`/`Dual2`), `compute_greeks` with `autodiff`/`closed_form` and pathwise `monte_carlo` methods, `GreeksResult` container (delta/gamma/vega/rho per model seed availability).
+- **YoY inflation analytical benchmark** — `benchmark_price_year_on_year_inflation_swap` with exact Black-model forward-CPI pricing and a closed-form Jarrow-Yildirim convexity adjustment (real-rate variance + real/CPI covariance profile); MC pricer now reports `analytical_benchmark_price`/`fair_swap_rate`.
+- **Vanilla rates & credit expansion** — FRA, European swaption, and single-name CDS pricers. `price_forward_rate_agreement`/`benchmark_price_forward_rate_agreement` (exact forward-rate valuation), `price_swaption`/`benchmark_price_swaption` (model-agnostic MC; exact LGM benchmark via 2D Gauss-Hermite over the bivariate-Gaussian state `(x(T_0), I)` with closed-form bonds and the `D(0,T_0)=P(0,T_0)e^{-I-\psi_2/2}` discount factor), and `price_credit_default_swap`/`benchmark_price_credit_default_swap` (survival-curve leg valuation, par-spread extraction, optional IR-model discounting).
+- **Options, rates & FX expansion** — Interest-rate cap/floor, STIR interest-rate future, and FX digital option pricers. `price_cap_floor`/`benchmark_price_cap_floor` (exact LGM caplet values by 2D Gauss-Hermite over the bivariate-Gaussian `(x(T_i), I(T_{i+1}))` pair via `_lgm_joint_moments`, deterministic known-fixing caplets, `n_paths=None` exact return), `price_stir_future`/`benchmark_price_stir_future` (exact `E[L]` by 1D Gauss-Hermite over `x(T) ~ N(0, ζ(T))` with no discounting, convexity adjustment reported), and `price_digital_option`/`benchmark_price_digital_option` (cash/asset-or-nothing Garman-Kohlhagen closed form, zero-vol intrinsic fallback, MC over any FX model).
 
 ---
 
@@ -63,7 +66,14 @@ Living status used by human and AI contributors to keep the project's progress v
 - [x] Inflation: Jarrow-Yildirim, Black CPI Forward.
 
 ### Pricing Engine
-- [x] Primary Monte Carlo pricers + analytical benchmarks for IRS, XCCY, FX forward/option, ZCIS, YoY, CPI option.
+- [x] Primary Monte Carlo pricers + analytical benchmarks for IRS, FRA, European swaption, cap/floor, STIR future, CDS, XCCY, FX forward/option, FX digital, ZCIS, YoY, CPI option.
+- [x] YoY inflation swap analytical benchmark (`benchmark_price_year_on_year_inflation_swap`) with Black exact forward-CPI and JY convexity-adjusted closed form.
+- [x] FRA (`price_forward_rate_agreement` / `benchmark_price_forward_rate_agreement`) — exact analytical forward-rate valuation, MC over any IR model.
+- [x] European swaption (`price_swaption` / `benchmark_price_swaption`) — model-agnostic MC; exact LGM benchmark by 2D Gauss-Hermite on the bivariate-Gaussian `(x(T_0), I)` state.
+- [x] Single-name CDS (`price_credit_default_swap` / `benchmark_price_credit_default_swap`) — survival-curve leg valuation, par spread, optional IR discounting, MC default-time sampling.
+- [x] Interest-rate cap/floor (`price_cap_floor` / `benchmark_price_cap_floor`) — exact LGM caplet benchmark via 2D Gauss-Hermite over `(x(T_i), I(T_{i+1}))` (`_lgm_joint_moments`), deterministic known fixings, `n_paths=None` exact return.
+- [x] STIR future (`price_stir_future` / `benchmark_price_stir_future`) — exact 1D Gauss-Hermite `E[L]` over `x(T) ~ N(0, ζ(T))`, no discounting, convexity adjustment.
+- [x] FX digital option (`price_digital_option` / `benchmark_price_digital_option`) — cash/asset-or-nothing Garman-Kohlhagen closed form with zero-vol intrinsic fallback.
 - [x] Model-agnostic calibration (`calibrate_ir_model_to_swaptions`).
 - [x] `PricingResult` dual dict/attribute access.
 - [x] Decoupled multi-factor construction (`from_ir_models` / `from_params`).
@@ -93,9 +103,9 @@ Living status used by human and AI contributors to keep the project's progress v
 - [x] AD-vs-analytical Black-76 and AD-vs-finite-difference convergence benchmarks.
 
 ### Quality, Tests & Hygiene
-- [x] 305 tests across unit / integration / benchmarks; dual pytest + unittest.
+- [x] 396 tests across unit / integration / benchmarks; dual pytest + unittest.
 - [x] Analytical-vs-MC, path-convergence, and AD-vs-analytical/FD Greeks benchmarks.
-- [x] 97.1% coverage (above 95.0% floor).
+- [x] 97.2% coverage (above 95.0% floor).
 - [x] Git hygiene: `*.pyc`, `.coverage`, caches untracked and ignored.
 
 ### Legacy Compatibility Cleanup (new policy)
@@ -107,15 +117,16 @@ Living status used by human and AI contributors to keep the project's progress v
 - [ ] Model: two-factor Gaussian IR / multi-currency LGM extension.
 - [ ] Bermudan exceptions & exercise-boundary pricing.
 - [ ] Greeks for additional trade types (interest-rate/CPI derivatives) and higher-order / cross-gamma seeds beyond the `spot_fx` diagonal.
-- [ ] `benchmark_price_year_on_year_inflation_swap` analytical benchmark (currently interpolated-CPI forward project).
 
 ---
 
 ## Current Focus (In Progress)
 
-- Autodiff Greeks layer landed (`greeks.py`); full AD engine + `compute_greeks` with analytical, MC, and Black-76 benchmark convergence tests; 305 tests, coverage 97.1%, all gates green.
+- Options, rates & FX expansion landed: interest-rate cap/floor (`price_cap_floor`) with exact LGM 2D-GH caplet benchmark, STIR interest-rate future (`price_stir_future`) with exact 1D-GH convexity benchmark, and FX digital option (`price_digital_option`) with Garman-Kohlhagen cash/asset closed form; 396 tests, coverage 97.2%, all gates green.
+- Vanilla rates & credit expansion stable: FRA, European swaption, single-name CDS.
+- YoY inflation analytical benchmark stable (`benchmark_price_year_on_year_inflation_swap`).
 - Portfolio & Exposure layer and end-to-end XVA ledger stable.
-- Next up: backlog ideas — collateral/COLVA XVA, IR/inflation Greeks for additional trade types, YoY inflation benchmark, two-factor Gaussian IR model.
+- Next up: backlog ideas — collateral/COLVA XVA, IR/inflation Greeks for additional trade types, two-factor Gaussian IR model.
 
 ## How to Update
 

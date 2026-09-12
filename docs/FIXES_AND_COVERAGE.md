@@ -17,6 +17,9 @@ Log of applied fixes and the current test-coverage picture. Regenerate the cover
 | 2026-09-09 | — | Legacy cleanup completed: removed residual "legacy"/"backwards-compatible" wording in `pricing_engine.py`; normalized stale alias references across `README.md`, `AGENTS.md`, and `docs/` (`price_irs`, `price_fx_forward`, `from_lgm_params`, `from_components`, `analytical_swaption_price`, `FXLGMParams`, etc.). | `pricing_engine.py`, `README.md`, `AGENTS.md`, `docs/` | 223/223 tests, coverage 98.0%, Ruff clean, Pyrefly 0 errors |
 | 2026-09-11 | — | Portfolio & Exposure layer: new `src/xvasim/portfolio.py` with `Trade` structural protocol, `FXForwardTrade`, `FXEuropeanOptionTrade`, `MarketSimulation`, `Portfolio` (netting set), `compute_portfolio_exposure`, `compute_portfolio_xva`; `FXModel` gained abstract `domestic_discount_factor`/`foreign_discount_factor` (implemented on `TwoCurrencyFXModel` via `interpolate_discount_factor`); root exports + 26 unit tests + 5 integration tests. | `portfolio.py`, `__init__.py`, `models/base.py`, `models/fx/two_currency.py`, `tests/unit/portfolio/test_portfolio.py`, `tests/integration/test_portfolio_xva_pipeline.py` | 254/254 tests, coverage 97.4%, Ruff clean, Pyrefly 0 errors |
 | 2026-09-11 | — | Autodiff Greeks layer: new `src/xvasim/greeks.py` with NumPy forward-mode AD engine (`Dual`/`Dual2` with chain-rule `exp/log/sqrt/erf/norm_cdf/relu/mean` operators), `compute_greeks(trade, fx_model, method=...)` returning a `GreeksResult` (delta, gamma, vega, rho_domestic, rho_foreign) for FX forwards/options, and per-model seed handling (curve-discounting models drop `rho` seeds, Heston reports `vega=None`, pathwise MC option `gamma=None`); root exports; unit (59) + benchmark (3) tests incl. AD-vs-analytical Black-76 and AD-vs-finite-difference convergence. | `greeks.py`, `__init__.py`, `tests/unit/greeks/`, `tests/benchmarks/test_greeks_autodiff.py` | 305/305 tests, coverage 97.1%, Ruff clean, Pyrefly 0 errors |
+| 2026-09-12 | — | YoY inflation analytical benchmark: added `benchmark_price_year_on_year_inflation_swap` (exact Black forward-CPI return `F(t)/F(s)`, and a closed-form Jarrow-Yildirim convexity adjustment `exp(−½Λ_r(t)+½Λ_r(s)+½V_r^{cond}(s,t)−σ_Iσ_rρ_{rI}∫_s^t B_r(u,t)du)` over the Gaussian `B_r(u,T)` kernel with HW/LGM drivers); wired `analytical_benchmark_price`/`fair_swap_rate` into `price_year_on_year_inflation_swap`; unit + statistical convergence tests (incl. Black exactness, JY MC convergence, zero-length periods, LGM drivers, unsupported-driver error). | `pricing_engine.py`, `tests/unit/pricing/test_inflation_pricing.py`, `tests/benchmarks/test_analytical_vs_mc.py` | 313/313 tests, coverage 97.2%, Ruff clean, Pyrefly 0 errors |
+| 2026-09-12 | — | Vanilla rates & credit expansion: added FRA (`price_forward_rate_agreement`/`benchmark_price_forward_rate_agreement`, exact forward-rate valuation), European swaption (`price_swaption`/`benchmark_price_swaption`; model-agnostic MC + an exact LGM benchmark evaluated by 2D Gauss-Hermite over the bivariate-Gaussian `(x(T_0), I)` state with closed-form LGM bonds and the `D(0,T_0)=P(0,T_0)e^{−I−ψ₂/2}` discount factor), and single-name CDS (`price_credit_default_swap`/`benchmark_price_credit_default_swap`; survival-curve leg valuation, par-spread extraction, optional IR-model discounting, MC default-time sampling). Fixed the initial swaption benchmark's forward-swap-rate convention to `S_0=(P(0,T_0)−P(0,T_n))/A_0` and replaced its normal (Bachelier) approximation with the exact quadrature. Root exports; unit tests (FRA/swaption/CDS) + 4 convergence benchmarks. | `pricing_engine.py`, `__init__.py`, `tests/unit/pricing/test_fra.py`, `tests/unit/pricing/test_swaption.py`, `tests/unit/pricing/test_cds.py`, `tests/benchmarks/test_analytical_vs_mc.py`, `README.md`, `docs/PROJECT_TRACKER.md` | 349/349 tests, coverage 97.3%, Ruff clean, Pyrefly 0 errors |
+| 2026-09-12 | — | Options, rates & FX expansion: added interest-rate cap/floor (`price_cap_floor`/`benchmark_price_cap_floor`) with exact LGM caplet values by 2D Gauss-Hermite over the bivariate-Gaussian `(x(T_i), I(T_{i+1}))` pair (new `_lgm_joint_moments` for cross-time state/integral law, deterministic known-fixing caplets, `n_paths=None` exact return); STIR interest-rate future (`price_stir_future`/`benchmark_price_stir_future`) pricing `100(1−E[L])` with no discounting and an exact 1D Gauss-Hermite `E[L]` over `x(T) ~ N(0, ζ(T))` reporting the convexity adjustment; and FX digital option (`price_digital_option`/`benchmark_price_digital_option`) for cash/asset-or-nothing payoff types with a Garman-Kohlhagen closed form (`Φ(ωd₂)`/`Φ(ωd₁)`) and zero-vol intrinsic fallback. Fixed the 1D Gauss-Hermite normalization in the STIR benchmark (must divide by `√π`, not `π`, in the 1D case) and hardened the FX-digital analytical dispatch so Heston models raise `TypeError` instead of an `AttributeError` on `fx_vol_ann`. | `pricing_engine.py`, `__init__.py`, `tests/unit/pricing/test_cap_floor.py`, `tests/unit/pricing/test_stir_future.py`, `tests/unit/pricing/test_fx_digital.py`, `tests/benchmarks/test_analytical_vs_mc.py`, `README.md`, `docs/PROJECT_TRACKER.md` | 396/396 tests, coverage 97.2%, Ruff clean, Pyrefly 0 errors |
 
 ### Known & Intended Behavior Notes
 
@@ -26,10 +29,10 @@ Log of applied fixes and the current test-coverage picture. Regenerate the cover
 
 ## Test Coverage
 
-### Current Snapshot (measured 2026-09-11)
+### Current Snapshot (measured 2026-09-12)
 
-- Total statements: 3,719; covered: 3,643; missing: 76.
-- **Overall coverage: 97.1%** (requirement: `fail_under = 95.0`).
+- Total statements: 4,309; covered: 4,220; missing: 89.
+- **Overall coverage: 97.2%** (requirement: `fail_under = 95.0`).
 - Branch coverage enabled; both pytest and unittest runners pass.
 
 ### Per-Module Coverage
@@ -48,7 +51,7 @@ Log of applied fixes and the current test-coverage picture. Regenerate the cover
 | `xvasim/models/fx/__init__.py` | 100.0% | — |
 | `xvasim/models/fx/garman_kohlhagen.py` | 100.0% | — |
 | `xvasim/models/fx/heston.py` | 98.4% | 393, 400 |
-| `xvasim/models/fx/two_currency.py` | 98.5% | 123, 129 |
+| `xvasim/models/fx/two_currency.py` | 100.0% | — |
 | `xvasim/models/inflation/__init__.py` | 100.0% | — |
 | `xvasim/models/inflation/black_inflation.py` | 98.0% | 88-93 |
 | `xvasim/models/inflation/jarrow_yildirim.py` | 96.6% | 135, 140; branches 272->276, 281->285, 286 |
@@ -59,10 +62,10 @@ Log of applied fixes and the current test-coverage picture. Regenerate the cover
 | `xvasim/models/ir/vasicek.py` | 100.0% | — |
 | `xvasim/models/registry.py` | 100.0% | — |
 | `xvasim/portfolio.py` | 93.2% | 95, 100, 105, 118, 132-133, 370-372, 432, 602-606, 614, 632-633, 791-792 |
-| `xvasim/pricing_engine.py` | 95.3% | 205, 211, 294-295, 594-596, 685, 924, 992-995, 1244-1249, 1270-1278, 1799-1810 |
+| `xvasim/pricing_engine.py` | 95.6% | 243, 249, 332-333, 632-634, 723, 962, 1099, 1192-1202, 1218, 1245-1246, 1253->1256, 1274-1275, 1292-1296, 1335-1338, 1555, 1826-1831, 1852-1860, 2749, 3100, 3146, 3148, 3258, 3268->3270, 3673-3684 |
 | `xvasim/qmc.py` | 99.0% | branch 585->588; 622 |
 | `xvasim/utils.py` | 100.0% | — |
-| **TOTAL** | **97.1%** | **76 statements/branches** |
+| **TOTAL** | **97.2%** | **89 statements/branches** |
 
 ### Modules Needing Attention
 

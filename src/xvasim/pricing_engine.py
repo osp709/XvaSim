@@ -1,9 +1,13 @@
 """Model-agnostic analytical and Monte Carlo pricing engine for derivatives.
 
 This module implements analytical and Monte Carlo derivative pricing for:
-- Foreign exchange forwards and European currency options.
+- Foreign exchange forwards, European currency options and binary (digital)
+  options.
 - Zero-coupon and year-on-year inflation swaps, inflation options / caps / floors.
 - Single-currency fixed-for-floating Interest Rate Swaps (IRS).
+- Single-period Forward Rate Agreements (FRA), European swaptions, interest
+  rate caps / floors and STIR (short-term) rate futures.
+- Single-name Credit Default Swaps (CDS) on any modular CreditModel.
 - Multi-currency / Cross-Currency Swaps (XCCY) supporting fixed-for-floating,
   fixed-for-fixed, and floating-for-floating (basis) structures.
 
@@ -29,10 +33,23 @@ Public API
 - :func:`benchmark_price_foreign_exchange_option` — analytical option benchmark.
 - :func:`price_interest_rate_swap` — price single-currency IRS.
 - :func:`benchmark_price_interest_rate_swap` — analytical IRS benchmark.
+- :func:`price_forward_rate_agreement` — price a Forward Rate Agreement (FRA).
+- :func:`benchmark_price_forward_rate_agreement` — analytical FRA benchmark.
+- :func:`price_swaption` — price a European swaption.
+- :func:`benchmark_price_swaption` — exact LGM swaption benchmark (2D Gauss-Hermite).
+- :func:`price_cap_floor` — price an interest rate cap / floor.
+- :func:`benchmark_price_cap_floor` — exact LGM cap / floor benchmark.
+- :func:`price_stir_future` — price a STIR (short-term) rate future.
+- :func:`benchmark_price_stir_future` — exact LGM STIR future benchmark.
+- :func:`price_digital_option` — price a binary (digital) FX option.
+- :func:`benchmark_price_digital_option` — analytical binary FX option benchmark.
+- :func:`price_credit_default_swap` — price a single-name Credit Default Swap (CDS).
+- :func:`benchmark_price_credit_default_swap` — analytical CDS benchmark.
 - :func:`price_cross_currency_swap` — price cross-currency swap.
 - :func:`benchmark_price_cross_currency_swap` — analytical XCCY benchmark.
 - :func:`price_zero_coupon_inflation_swap` — price zero-coupon inflation swaps.
 - :func:`benchmark_price_zero_coupon_inflation_swap` — analytical ZCIS benchmark.
+- :func:`benchmark_price_year_on_year_inflation_swap` — analytical YoY swap benchmark.
 - :func:`price_year_on_year_inflation_swap` — price year-on-year inflation swaps.
 - :func:`price_consumer_price_index_option` — price European CPI index options
   and inflation caps / floors.
@@ -51,10 +68,17 @@ import enum
 import typing
 
 import numpy as np
+from numpy.polynomial.hermite import hermgauss
 from scipy.optimize import brentq
 from scipy.stats import norm
 
-from .models.base import FXModel, InflationModel, InterestRateModel
+from .models.base import (
+    CreditModel,
+    FXModel,
+    InflationModel,
+    InterestRateModel,
+)
+from .models.credit.cir import CIRHazardRateModel, CIRHazardRateParams
 from .models.fx.garman_kohlhagen import (
     GarmanKohlhagenFXModel,
     GarmanKohlhagenFXParams,
@@ -63,26 +87,40 @@ from .models.fx.heston import HestonFXModel, HestonFXParams
 from .models.fx.two_currency import TwoCurrencyFXModel
 from .models.inflation.black_inflation import BlackInflationModel
 from .models.inflation.jarrow_yildirim import JarrowYildirimModel
+from .models.ir.hull_white import HullWhite1FModel
 from .models.ir.lgm import LGMModel, LGMParams
-from .qmc import RandomSequenceType
+from .qmc import RandomSequenceType, generate_normal_draws
 
 __all__ = [
     "LGMParams",
     "OptionType",
     "PricingResult",
     "SwapLegType",
+    "benchmark_price_cap_floor",
     "benchmark_price_consumer_price_index_option",
+    "benchmark_price_credit_default_swap",
     "benchmark_price_cross_currency_swap",
+    "benchmark_price_digital_option",
     "benchmark_price_foreign_exchange_forward",
     "benchmark_price_foreign_exchange_option",
+    "benchmark_price_forward_rate_agreement",
     "benchmark_price_interest_rate_swap",
+    "benchmark_price_stir_future",
+    "benchmark_price_swaption",
+    "benchmark_price_year_on_year_inflation_swap",
     "benchmark_price_zero_coupon_inflation_swap",
     "calibrate_ir_model_to_swaptions",
+    "price_cap_floor",
     "price_consumer_price_index_option",
+    "price_credit_default_swap",
     "price_cross_currency_swap",
+    "price_digital_option",
     "price_foreign_exchange_forward",
     "price_foreign_exchange_option",
+    "price_forward_rate_agreement",
     "price_interest_rate_swap",
+    "price_stir_future",
+    "price_swaption",
     "price_year_on_year_inflation_swap",
     "price_zero_coupon_inflation_swap",
 ]
@@ -954,6 +992,311 @@ def price_foreign_exchange_option(
 
     return PricingResult(res_dict)
 
+
+def benchmark_price_digital_option(
+    model: (
+        FXModel
+        | GarmanKohlhagenFXParams
+        | HestonFXParams
+        | None
+    ) = None,
+    strike: float = 1.0,
+    maturity_yrs: float = 1.0,
+    notional: float = 1.0,
+    option_type: OptionType | str = OptionType.CALL,
+    payoff_type: str = "cash",
+    cash_amount: float = 1.0,
+    *,
+    params: (
+        FXModel
+        | GarmanKohlhagenFXParams
+        | HestonFXParams
+        | None
+    ) = None,
+) -> PricingResult:
+    r"""Analytical benchmark pricing for a binary (digital) FX option.
+
+    Supported payoff types:
+
+    - **cash** (cash-or-nothing): pays :math:`N \times \texttt{cash\_amount}`
+      in domestic currency when the option terminates in the money.
+    - **asset** (asset-or-nothing): delivers :math:`N \times S(T)` in
+      domestic currency when the option terminates in the money.
+
+    Under the lognormal (Garman-Kohlhagen / single-factor Two-Currency)
+    model the binary prices are
+
+    .. math::
+        V_{cash}  = N\,c\,P_d(0,T)\,\Phi(\omega d_2)
+        V_{asset} = N\,P_d(0,T)\,F(0,T)\,\Phi(\omega d_1)
+
+    with :math:`\omega = +1` for calls and :math:`-1` for puts, forward
+    :math:`F(0,T) = S_0 P_f(0,T)/P_d(0,T)` and
+    :math:`d_{1,2} = \bigl(\ln(F/K) \pm \tfrac{1}{2}\sigma^2 T\bigr)/(\sigma\sqrt{T})`.
+
+    Args:
+        model: Foreign exchange model, either an instantiated
+            :class:`~xvasim.models.base.FXModel` or a supported FX parameter
+            dataclass.
+        strike: Option strike (domestic per foreign).
+        maturity_yrs: Expiry in years.
+        notional: Notional (for cash binaries, number of units of
+            ``cash_amount``; for asset binaries, notional in foreign currency).
+        option_type: :class:`OptionType` member or string (``'call'`` /
+            ``'put'``).
+        payoff_type: Either ``'cash'`` (cash-or-nothing) or ``'asset'``
+            (asset-or-nothing).
+        cash_amount: Fixed cash payout per notional unit paid at expiry of a
+            cash-or-nothing binary.
+        params: Alternative to *model*: a supported parameter dataclass.
+
+    Returns:
+        :class:`PricingResult` containing ``price`` and diagnostics
+        (``forward_fx``, ``d1``, ``d2``).
+
+    Raises:
+        TypeError: If the resolved model has no analytical binary format.
+        ValueError: If *payoff_type* or *option_type* is invalid.
+    """
+    is_call = _resolve_option_type(option_type)
+    is_cash = _resolve_payoff_type(payoff_type)
+    fx_model = _resolve_fx_model(model=model, params=params)
+
+    if isinstance(fx_model, TwoCurrencyFXModel):
+        df_d = float(
+            fx_model.domestic_ir_model.interpolate_discount_factor(maturity_yrs)
+        )
+        df_f = float(
+            fx_model.foreign_ir_model.interpolate_discount_factor(maturity_yrs)
+        )
+        fwd_fx = fx_model.spot_fx * (df_f / max(df_d, 1e-18))
+        vol = fx_model.fx_vol_ann
+    elif hasattr(fx_model, "forward_rate") and hasattr(
+        fx_model, "domestic_discount_factor"
+    ) and hasattr(fx_model, "fx_vol_ann"):
+        df_d = float(fx_model.domestic_discount_factor(maturity_yrs))
+        fwd_fx = float(fx_model.forward_rate(maturity_yrs))
+        vol = float(fx_model.fx_vol_ann)
+    else:
+        msg = (
+            f"Analytical digital benchmark not supported for "
+            f"{type(fx_model).__name__}"
+        )
+        raise TypeError(msg)
+
+    total_std = vol * np.sqrt(maturity_yrs)
+    if total_std < 1e-12:
+        exercised = float(fwd_fx > strike) if is_call else float(fwd_fx < strike)
+        if exercised < 0.5:
+            return PricingResult(
+                price=0.0,
+                forward_fx=fwd_fx,
+                payoff_type=payoff_type,
+            )
+        if is_cash:
+            value = notional * cash_amount * df_d
+        else:
+            value = notional * df_d * fwd_fx
+        return PricingResult(
+            price=value,
+            forward_fx=fwd_fx,
+            payoff_type=payoff_type,
+        )
+
+    d1 = (np.log(fwd_fx / strike) + 0.5 * vol * vol * maturity_yrs) / total_std
+    d2 = d1 - total_std
+    if is_cash:
+        prob = float(norm.cdf(d2) if is_call else norm.cdf(-d2))
+        value = notional * cash_amount * df_d * prob
+    else:
+        prob = float(norm.cdf(d1) if is_call else norm.cdf(-d1))
+        value = notional * df_d * fwd_fx * prob
+
+    return PricingResult(
+        price=value,
+        forward_fx=fwd_fx,
+        d1=float(d1),
+        d2=float(d2),
+        payoff_type=payoff_type,
+    )
+
+
+def price_digital_option(
+    model: (
+        FXModel
+        | GarmanKohlhagenFXParams
+        | HestonFXParams
+        | None
+    ) = None,
+    strike: float = 1.0,
+    maturity_yrs: float = 1.0,
+    notional: float = 1.0,
+    option_type: OptionType | str = OptionType.CALL,
+    payoff_type: str = "cash",
+    cash_amount: float = 1.0,
+    n_paths: int = 100_000,
+    n_steps: int = 100,
+    seed: int | None = 42,
+    random_type: RandomSequenceType | str = RandomSequenceType.PSEUDO,
+    scramble: bool = True,
+    *,
+    params: (
+        FXModel
+        | GarmanKohlhagenFXParams
+        | HestonFXParams
+        | None
+    ) = None,
+) -> PricingResult:
+    r"""Price a binary (digital) FX option via Monte Carlo under any FX model.
+
+    Payoffs (paid at :math:`T`):
+
+    - **Cash-or-nothing** (call): :math:`N \times \texttt{cash\_amount} \times
+      \mathbf{1}\{S(T) > K\}`.
+    - **Asset-or-nothing** (call): :math:`N \times S(T) \times
+      \mathbf{1}\{S(T) > K\}`.
+    - Puts use the complementary exercise events :math:`\{S(T) < K\}`.
+
+    Args:
+        model: Foreign exchange model, either an instantiated
+            :class:`~xvasim.models.base.FXModel` or a supported FX parameter
+            dataclass.
+        strike: Option strike (domestic per foreign).
+        maturity_yrs: Expiry in years.
+        notional: Notional (units of ``cash_amount`` for cash binaries,
+            foreign-currency notional for asset binaries).
+        option_type: :class:`OptionType` member or string (``'call'`` /
+            ``'put'``).
+        payoff_type: Either ``'cash'`` (cash-or-nothing) or ``'asset'``
+            (asset-or-nothing).
+        cash_amount: Fixed cash payout per notional unit paid at expiry.
+        n_paths: Number of Monte Carlo paths.
+        n_steps: Number of simulation time steps.
+        seed: Random seed.
+        random_type: Random sequence type (:class:`RandomSequenceType` or str).
+        scramble: If True, applies scrambling to QMC sequences.
+        params: Alternative to *model*: a supported parameter dataclass.
+
+    Returns:
+        :class:`PricingResult` with ``price``, ``std_error``,
+        ``fx_terminal`` and (where available) ``analytical_benchmark_price``.
+
+    Raises:
+        ValueError: If *payoff_type* or *option_type* is invalid.
+    """
+    is_call = _resolve_option_type(option_type)
+    is_cash = _resolve_payoff_type(payoff_type)
+    fx_model = _resolve_fx_model(model=model, params=params)
+
+    if isinstance(fx_model, TwoCurrencyFXModel):
+        times, x_dom, _x_for, fx_paths = fx_model.simulate_paths(
+            maturity_yrs,
+            n_paths,
+            n_steps,
+            random_type=random_type,
+            seed=seed,
+            scramble=scramble,
+        )
+        s_t = fx_paths[:, -1]
+        dom_df = fx_model.domestic_ir_model.discount_path(times, x_dom)
+        df_t = dom_df[:, -1]
+    else:
+        sim_res = fx_model.simulate_paths(
+            maturity_yrs,
+            n_paths,
+            n_steps,
+            random_type=random_type,
+            seed=seed,
+            scramble=scramble,
+        )
+        fx_paths = sim_res[-1] if isinstance(sim_res, tuple) else sim_res
+        s_t = fx_paths[:, -1]
+        if hasattr(fx_model, "domestic_discount_factor"):
+            df_val = float(fx_model.domestic_discount_factor(maturity_yrs))
+            df_t = np.full(n_paths, df_val, dtype=np.float64)
+        else:
+            df_t = np.ones(n_paths, dtype=np.float64)
+
+    if is_call:
+        exercised = s_t > strike
+    else:
+        exercised = s_t < strike
+    exercised_arr = np.asarray(exercised, dtype=np.float64)
+
+    if is_cash:
+        payoff = notional * cash_amount * exercised_arr * df_t
+    else:
+        payoff = notional * s_t * exercised_arr * df_t
+
+    price = float(np.mean(payoff))
+    std_error = float(np.std(payoff) / np.sqrt(n_paths))
+
+    try:
+        ana_res = benchmark_price_digital_option(
+            model=fx_model,
+            strike=strike,
+            maturity_yrs=maturity_yrs,
+            notional=notional,
+            option_type="call" if is_call else "put",
+            payoff_type=payoff_type,
+            cash_amount=cash_amount,
+        )
+        ana_price: float | None = ana_res["price"]
+    except Exception:
+        ana_price = None
+
+    res_dict: dict[str, float | np.ndarray] = {
+        "price": price,
+        "std_error": std_error,
+        "fx_terminal": s_t,
+    }
+    if ana_price is not None:
+        res_dict["analytical_benchmark_price"] = ana_price
+
+    return PricingResult(res_dict)
+
+
+def _resolve_payoff_type(payoff_type: str) -> bool:
+    """Resolve a binary ``payoff_type`` string to its cash flag.
+
+    Returns:
+        True for "cash" cash-or-nothing, False for "asset" asset-or-nothing.
+    """
+    if isinstance(payoff_type, str):
+        resolved = payoff_type.strip().lower()
+        if resolved not in ("cash", "asset"):
+            msg = (
+                f"payoff_type must be 'cash' or 'asset', "
+                f"got {payoff_type!r}"
+            )
+            raise ValueError(msg)
+        return resolved == "cash"
+    msg = f"payoff_type must be a str, got {type(payoff_type).__name__}"
+    raise TypeError(msg)
+
+
+def _resolve_option_type(option_type: OptionType | str) -> bool:
+    """Resolve an :class:`OptionType` member or string to a call flag."""
+    if isinstance(option_type, str):
+        try:
+            resolved = OptionType(option_type.strip().lower())
+        except ValueError:
+            msg = (
+                f"option_type must be OptionType.CALL, OptionType.PUT, "
+                f"'call', or 'put', got {option_type!r}"
+            )
+            raise ValueError(msg) from None
+    elif isinstance(option_type, OptionType):
+        resolved = option_type
+    else:
+        msg = (
+            f"option_type must be an OptionType or str, "
+            f"got {type(option_type).__name__}"
+        )
+        raise TypeError(msg)
+    return resolved is OptionType.CALL
+
+
 # ---------------------------------------------------------------------------
 # Inflation Pricing Engine
 # ---------------------------------------------------------------------------
@@ -1001,6 +1344,235 @@ def benchmark_price_zero_coupon_inflation_swap(
         price=float(price),
         fair_swap_rate=fair_swap_rate,
         forward_cpi=forward_cpi_val,
+    )
+
+
+def _b_function_kernel(kappa_ann: float, start_yrs: float, horizon_yrs: float) -> float:
+    r"""B-kernel :math:`B(u,T) = (1 - e^{-\kappa (T - u)}) / \kappa`.
+
+    Returns the remaining basis-point sensitivity of a horizon-:math:`T` claim to
+    the short-rate state observed at time :math:`u`.
+
+    Args:
+        kappa_ann: Mean-reversion speed (annualised).
+        start_yrs: Observation time :math:`u` in years.
+        horizon_yrs: Claim horizon :math:`T` in years.
+
+    Returns:
+        The B-kernel value (years).
+    """
+    tau = max(horizon_yrs - start_yrs, 0.0)
+    if abs(kappa_ann) < 1e-10:
+        return tau
+    return (1.0 - np.exp(-kappa_ann * tau)) / kappa_ann
+
+
+def _ir_b_kernel_profile(
+    ir_model: InterestRateModel,
+) -> tuple[float, typing.Callable[[float], float]]:
+    """Extract the Gaussian ``(kappa, sigma(t))`` volatility profile of an IR model.
+
+    Args:
+        ir_model: An instantaneous short-rate model.
+
+    Returns:
+        A tuple ``(kappa_ann, sigma_fn)`` where ``sigma_fn(t)`` returns the
+        annualised short-rate volatility at time ``t``.
+
+    Raises:
+        ValueError: If the model does not expose a Gaussian B-kernel structure.
+    """
+    if isinstance(ir_model, LGMModel):
+        return ir_model.kappa_ann, ir_model.sigma_at
+    if isinstance(ir_model, HullWhite1FModel):
+        return ir_model.a_ann, lambda t: ir_model.sigma_ann
+    msg = (
+        "Year-on-year convexity adjustment requires Hull-White or LGM real-rate "
+        f"drivers, got {type(ir_model).__name__}"
+    )
+    raise ValueError(msg)
+
+
+def _integrated_real_rate_variance(
+    ir_model: InterestRateModel,
+    start_yrs: float,
+    end_yrs: float,
+    horizon_yrs: float,
+) -> float:
+    r"""Integrated real short-rate variance over ``[start_yrs, end_yrs]``.
+
+    Computes :math:`\int_s^t \sigma_r(u)^2 B_r(u,T)^2 du`.
+
+    Args:
+        ir_model: The real interest rate model.
+        start_yrs: Lower integration bound in years.
+        end_yrs: Upper integration bound in years.
+        horizon_yrs: B-kernel horizon :math:`T` in years.
+
+    Returns:
+        The integrated variance (decimal squared years).
+    """
+    if end_yrs <= start_yrs:
+        return 0.0
+    kappa_ann, sigma_fn = _ir_b_kernel_profile(ir_model)
+    n_steps = 100
+    grid = np.linspace(start_yrs, end_yrs, n_steps + 1)
+    dt_int = (end_yrs - start_yrs) / n_steps
+    total = 0.0
+    for index in range(n_steps):
+        t_mid = 0.5 * (grid[index] + grid[index + 1])
+        b_val = _b_function_kernel(kappa_ann, t_mid, horizon_yrs)
+        sig_val = sigma_fn(t_mid)
+        total += sig_val * sig_val * b_val * b_val * dt_int
+    return float(total)
+
+
+def _integrated_real_cpi_covariance(
+    model: JarrowYildirimModel,
+    start_yrs: float,
+    end_yrs: float,
+    horizon_yrs: float,
+) -> float:
+    r"""Integrated real-rate / CPI covariance over ``[start_yrs, end_yrs]``.
+
+    Computes :math:`\sigma_I \rho_{rI} \int_s^t \sigma_r(u) B_r(u,T) du`.
+
+    Args:
+        model: A :class:`JarrowYildirimModel`.
+        start_yrs: Lower integration bound in years.
+        end_yrs: Upper integration bound in years.
+        horizon_yrs: B-kernel horizon :math:`T` in years.
+
+    Returns:
+        The integrated covariance (decimal squared years).
+    """
+    if end_yrs <= start_yrs:
+        return 0.0
+    kappa_ann, sigma_fn = _ir_b_kernel_profile(model.real_ir_model)
+    rho_r_i = float(model.correlation_matrix[1, 2])
+    vol_cpi = model.cpi_vol_ann
+    n_steps = 100
+    grid = np.linspace(start_yrs, end_yrs, n_steps + 1)
+    dt_int = (end_yrs - start_yrs) / n_steps
+    total = 0.0
+    for index in range(n_steps):
+        t_mid = 0.5 * (grid[index] + grid[index + 1])
+        b_val = _b_function_kernel(kappa_ann, t_mid, horizon_yrs)
+        total += vol_cpi * sigma_fn(t_mid) * rho_r_i * b_val * dt_int
+    return float(total)
+
+
+def benchmark_price_year_on_year_inflation_swap(
+    model: InflationModel,
+    fixed_rate_ann: float,
+    payment_times_yrs: np.ndarray | list[float],
+    notional: float = 1.0,
+    is_payer: bool = True,
+) -> PricingResult:
+    """Analytical benchmark pricing for a Year-on-Year (YoY) Inflation Swap.
+
+    For each period :math:`[t_{i-1}, t_i]` the discounted period payoff is computed
+    in closed form from the expectation of the CPI return under the :math:`t_i`
+    forward measure:
+
+    .. math::
+        \\mathbb{E}^{\\mathbb{Q}^{t_i}}\\left[\\frac{I(t_i)}{I(t_{i-1})}\\right]
+
+    - :class:`BlackInflationModel`: the forward CPI curve is drift-less under the
+      forward measure, so the expected return equals :math:`F(0,t_i)/F(0,t_{i-1})`
+      exactly (no convexity adjustment).
+    - :class:`JarrowYildirimModel`: a convexity adjustment is applied using the
+      real-rate variance profile
+      :math:`\\exp(-\\tfrac{1}{2}\\Lambda_r(t_i) + \\tfrac{1}{2}\\Lambda_r(t_{i-1})
+      + \\tfrac{1}{2} V_r^{cond}(t_{i-1}, t_i)
+      - \\sigma_I \\sigma_r \\rho_{rI} \\int_{t_{i-1}}^{t_i} B_r(u, t_i) du )`
+      with :math:`\\Lambda_r(T) = \\int_0^T \\sigma_r(u)^2 B_r(u, T)^2 du` and
+      :math:`V_r^{cond}(s, t) = \\int_s^t \\sigma_r(u)^2 B_r(u, t)^2 du`.
+
+    The period PV equals :math:`P_n(0,t_i)\\,(R_i - 1) - K (t_i - t_{i-1}) P_n(0,t_i)`
+    per unit notional, signed by ``is_payer``.
+
+    Args:
+        model: An instantiated :class:`~xvasim.models.base.InflationModel`.
+        fixed_rate_ann: Annualised fixed swap coupon rate (e.g. 0.025 for 2.5%).
+        payment_times_yrs: Tenors / payment times in years.
+        notional: Trade notional amount.
+        is_payer: If True, pays fixed and receives inflation; if False, receives fixed.
+
+    Returns:
+        :class:`PricingResult` with ``"price"``, ``"fair_swap_rate"``, and
+        ``"period_cash_flows"``.
+    """
+    if not isinstance(model, InflationModel):
+        msg = f"model must be an InflationModel, got {type(model).__name__}"
+        raise TypeError(msg)
+
+    pay_times = np.sort(np.asarray(payment_times_yrs, dtype=np.float64))
+    if len(pay_times) == 0:
+        return PricingResult(price=0.0, fair_swap_rate=0.0, period_cash_flows=[])
+
+    has_nominal_df = hasattr(model, "interpolate_nominal_df")
+    nominal_ir = getattr(model, "nominal_ir_model", None)
+
+    period_cash_flows: list[float] = []
+    float_pvs: list[float] = []
+    discount_weights: list[float] = []
+
+    prev_t = 0.0
+    for curr_t_val in pay_times:
+        curr_t = float(curr_t_val)
+        d_period = curr_t - prev_t
+        fwd_start = model.forward_cpi(prev_t)
+        fwd_end = model.forward_cpi(curr_t)
+        naive_return = fwd_end / max(fwd_start, 1e-18)
+
+        if isinstance(model, JarrowYildirimModel):
+            lam_end = _integrated_real_rate_variance(
+                model.real_ir_model, 0.0, curr_t, curr_t
+            )
+            lam_start = _integrated_real_rate_variance(
+                model.real_ir_model, 0.0, prev_t, prev_t
+            )
+            var_cond = _integrated_real_rate_variance(
+                model.real_ir_model, prev_t, curr_t, curr_t
+            )
+            cov_r_i = _integrated_real_cpi_covariance(
+                model, prev_t, curr_t, curr_t
+            )
+            adjustment = np.exp(
+                -0.5 * lam_end + 0.5 * lam_start + 0.5 * var_cond - cov_r_i
+            )
+            adjusted_return = naive_return * float(adjustment)
+        else:
+            adjusted_return = naive_return
+
+        if has_nominal_df:
+            black_model = typing.cast(BlackInflationModel, model)
+            p_nom = float(black_model.interpolate_nominal_df(curr_t))
+        elif nominal_ir is not None:
+            p_nom = float(nominal_ir.interpolate_discount_factor(curr_t))
+        else:
+            p_nom = 1.0
+
+        float_pv = p_nom * (adjusted_return - 1.0)
+        fixed_pv = fixed_rate_ann * d_period * p_nom
+        net_pv = (float_pv - fixed_pv) if is_payer else (fixed_pv - float_pv)
+
+        period_cash_flows.append(notional * float(net_pv))
+        float_pvs.append(float(float_pv))
+        discount_weights.append(d_period * p_nom)
+
+        prev_t = curr_t
+
+    price = float(np.sum(period_cash_flows))
+    sum_float = float(np.sum(float_pvs))
+    sum_weights = float(np.sum(discount_weights))
+    fair_swap_rate = sum_float / max(sum_weights, 1e-18)
+
+    return PricingResult(
+        price=price,
+        fair_swap_rate=fair_swap_rate,
+        period_cash_flows=period_cash_flows,
     )
 
 
@@ -1128,6 +1700,14 @@ def price_year_on_year_inflation_swap(
     if len(pay_times) == 0:
         return PricingResult(price=0.0, std_error=0.0, period_cash_flows=[])
 
+    ana_res = benchmark_price_year_on_year_inflation_swap(
+        model=model,
+        fixed_rate_ann=fixed_rate_ann,
+        payment_times_yrs=pay_times,
+        notional=notional,
+        is_payer=is_payer,
+    )
+
     maturity_yrs = float(pay_times[-1])
     n_steps = max(int(np.ceil(maturity_yrs * n_steps_per_year)), len(pay_times))
 
@@ -1178,6 +1758,8 @@ def price_year_on_year_inflation_swap(
         price=price,
         std_error=std_error,
         period_cash_flows=period_pvs,
+        analytical_benchmark_price=float(ana_res["price"]),
+        fair_swap_rate=float(ana_res["fair_swap_rate"]),
     )
 
 def benchmark_price_consumer_price_index_option(
@@ -1650,6 +2232,1298 @@ def price_interest_rate_swap(
         annuity=annuity,
         period_cash_flows=period_cfs,
     )
+
+# ---------------------------------------------------------------------------
+# Public pricing functions: Forward Rate Agreement (FRA)
+# ---------------------------------------------------------------------------
+
+
+def benchmark_price_forward_rate_agreement(
+    model: InterestRateModel | LGMParams,
+    fixed_rate_ann: float,
+    start_yrs: float,
+    end_yrs: float,
+    notional: float = 1.0,
+    is_payer: bool = True,
+) -> PricingResult:
+    r"""Analytical benchmark pricing for a Forward Rate Agreement (FRA).
+
+    The value today is obtained from the model's initial discount curve via the
+    forward rate :math:`F(0;T_1,T_2) = (P(0,T_1)/P(0,T_2)-1)/\tau`:
+
+    .. math::
+        V = N\,\tau\,P(0,T_2)\,\bigl(F(0;T_1,T_2) - K\bigr)
+
+    Args:
+        model: An instantiated :class:`~xvasim.models.base.InterestRateModel`
+            or an :class:`~xvasim.models.ir.lgm.LGMParams` parameter dataclass.
+        fixed_rate_ann: Annualised contracted FRA rate :math:`K`.
+        start_yrs: Fixing / period start time :math:`T_1` in years.
+        end_yrs: Maturity / period end time :math:`T_2` in years.
+        notional: FRA notional amount (default: 1.0).
+        is_payer: True for paying the fixed rate (receiving floating).
+
+    Returns:
+        :class:`PricingResult` containing ``price``, ``forward_rate``,
+        ``start_discount_factor``, ``end_discount_factor``, ``fixed_leg_pv``
+        and ``floating_leg_pv``.
+    """
+    return price_forward_rate_agreement(
+        model=model,
+        fixed_rate_ann=fixed_rate_ann,
+        start_yrs=start_yrs,
+        end_yrs=end_yrs,
+        notional=notional,
+        is_payer=is_payer,
+        n_paths=None,
+    )
+
+
+def price_forward_rate_agreement(
+    model: InterestRateModel | LGMParams,
+    fixed_rate_ann: float,
+    start_yrs: float,
+    end_yrs: float,
+    notional: float = 1.0,
+    is_payer: bool = True,
+    n_paths: int | None = 10_000,
+    n_steps_per_year: int = 20,
+    seed: int | None = None,
+    random_type: RandomSequenceType | str = RandomSequenceType.PSEUDO,
+    scramble: bool = True,
+) -> PricingResult:
+    r"""Price a single-period Forward Rate Agreement (FRA) under any IR model.
+
+    A FRA on the period :math:`[T_1, T_2]` with year fraction
+    :math:`\tau = T_2 - T_1` exchanges a fixed rate :math:`K` against the
+    floating rate realised at :math:`T_1`,
+    :math:`L(T_1;T_1,T_2) = (1/P(T_1,T_2) - 1)/\tau`. The buyer
+    (``is_payer=True``) pays fixed and receives floating, the payoff being
+    settled at :math:`T_2`.
+
+    Args:
+        model: An instantiated :class:`~xvasim.models.base.InterestRateModel`
+            or an :class:`~xvasim.models.ir.lgm.LGMParams` parameter dataclass.
+        fixed_rate_ann: Annualised contracted FRA rate :math:`K` (e.g. 0.03).
+        start_yrs: Fixing / period start time :math:`T_1` in years.
+        end_yrs: Maturity / period end time :math:`T_2` in years.
+        notional: FRA notional amount (default: 1.0).
+        is_payer: True for paying the fixed rate, receiving floating.
+        n_paths: Number of Monte Carlo simulation paths (default: 10,000).
+            If None, computes the exact analytical price from the discount curve.
+        n_steps_per_year: Number of simulation steps per year (for Monte Carlo).
+        seed: Random seed for Monte Carlo simulation.
+        random_type: Random sequence generator type (:class:`RandomSequenceType`
+            or str).
+        scramble: If True, applies scrambling to QMC sequences.
+
+    Returns:
+        :class:`PricingResult` containing ``price``, ``std_error``,
+        ``analytical_benchmark_price``, ``forward_rate``,
+        ``fixed_leg_pv`` and ``floating_leg_pv``.
+    """
+    ir_model = _get_ir_model(model)
+    start = float(start_yrs)
+    end = float(end_yrs)
+    if start < 0.0:
+        raise ValueError("start_yrs must be non-negative.")
+    if end <= start:
+        raise ValueError("end_yrs must be strictly greater than start_yrs.")
+
+    p_start = float(ir_model.interpolate_discount_factor(start))
+    p_end = float(ir_model.interpolate_discount_factor(end))
+    tau = end - start
+    forward_rate = (p_start / max(p_end, 1e-18) - 1.0) / max(tau, 1e-18)
+
+    floating_leg_pv = notional * forward_rate * tau * p_end
+    fixed_leg_pv = notional * fixed_rate_ann * tau * p_end
+    if is_payer:
+        price_analytical = floating_leg_pv - fixed_leg_pv
+    else:
+        price_analytical = fixed_leg_pv - floating_leg_pv
+
+    base_result: dict[str, typing.Any] = {
+        "forward_rate": float(forward_rate),
+        "start_yrs": start,
+        "end_yrs": end,
+        "tau_yrs": tau,
+        "start_discount_factor": float(p_start),
+        "end_discount_factor": float(p_end),
+        "fixed_leg_pv": float(fixed_leg_pv),
+        "floating_leg_pv": float(floating_leg_pv),
+        "analytical_benchmark_price": float(price_analytical),
+    }
+
+    if n_paths is None:
+        return PricingResult(price=float(price_analytical), **base_result)
+
+    maturity = end
+    n_steps = max(int(np.ceil(maturity * n_steps_per_year)), 2)
+    sim_times = np.linspace(0.0, maturity, n_steps + 1)
+
+    x_paths = ir_model.simulate_paths(
+        times=sim_times,
+        n_paths=n_paths,
+        random_type=random_type,
+        seed=seed,
+        scramble=scramble,
+    )
+    df_paths = ir_model.discount_path(sim_times, x_paths)
+
+    idx_start = int(np.argmin(np.abs(sim_times - start)))
+    idx_end = int(np.argmin(np.abs(sim_times - end)))
+
+    if start == 0.0:
+        l_paths = np.full(n_paths, (1.0 / p_end - 1.0) / tau, dtype=np.float64)
+    else:
+        p_mat = ir_model.zero_coupon_bond(start, end, x_paths[:, idx_start])
+        l_paths = (1.0 / np.maximum(p_mat, 1e-18) - 1.0) / tau
+
+    pv_net_paths = notional * tau * (l_paths - fixed_rate_ann) * df_paths[:, idx_end]
+    if not is_payer:
+        pv_net_paths = -pv_net_paths
+
+    price_mc = float(np.mean(pv_net_paths))
+    std_error = float(np.std(pv_net_paths, ddof=1) / np.sqrt(n_paths))
+
+    return PricingResult(price=price_mc, std_error=std_error, **base_result)
+
+
+def benchmark_price_swaption(
+    model: InterestRateModel | LGMParams,
+    expiry_yrs: float,
+    swap_tenor_yrs: float,
+    fixed_rate_ann: float,
+    pay_freq_yrs: float = 0.5,
+    notional: float = 1.0,
+    is_payer: bool = True,
+) -> PricingResult:
+    r"""Analytical benchmark pricing for a European swaption.
+
+    Currently supports LGM models (or :class:`LGMParams`). The expectation
+    of the discounted payoff is evaluated exactly: the closed-form LGM bond
+    prices ``P(T_0,T_i)`` give the swap value ``V(T_0)`` as a function of the
+    Gaussian state ``x(T_0)``, while the discount factor
+    ``D(0,T_0) = P(0,T_0)\exp(-I - \psi_2/2)`` depends on both ``x(T_0)`` and
+    the path integral ``I = \int_0^{T_0} e^{-\kappa s}x(s)\,ds``. The pair
+    ``(x(T_0), I)`` is bivariate Gaussian, so the price follows from 2D
+    Gauss-Hermite quadrature. The option annuity ``A_0 = \sum_i \tau_i
+    P(0,T_i)`` and forward swap rate ``S_0 = (P(0,T_0) - P(0,T_n))/A_0``
+    are also reported, together with ``normal_vol_ann`` (the annuity-weighted
+    *H*-function Bachelier volatility used for LGM swaption calibration).
+
+    Args:
+        model: An :class:`~xvasim.models.ir.lgm.LGMModel` or
+            :class:`~xvasim.models.ir.lgm.LGMParams`.
+        expiry_yrs: Swaption expiry in years.
+        swap_tenor_yrs: Underlying swap tenor in years.
+        fixed_rate_ann: Annualised fixed rate of the underlying swap.
+        pay_freq_yrs: Fixed-leg payment frequency in years (default 0.5).
+        notional: Notional amount (default: 1.0).
+        is_payer: True for a payer swaption, False for a receiver swaption.
+
+    Returns:
+        :class:`PricingResult` containing ``price``, ``forward_swap_rate``,
+        ``annuity`` and ``normal_vol_ann``.
+    """
+    return price_swaption(
+        model=model,
+        expiry_yrs=expiry_yrs,
+        swap_tenor_yrs=swap_tenor_yrs,
+        fixed_rate_ann=fixed_rate_ann,
+        pay_freq_yrs=pay_freq_yrs,
+        notional=notional,
+        is_payer=is_payer,
+        n_paths=None,
+    )
+
+
+def price_swaption(
+    model: InterestRateModel | LGMParams,
+    expiry_yrs: float,
+    swap_tenor_yrs: float,
+    fixed_rate_ann: float,
+    pay_freq_yrs: float = 0.5,
+    notional: float = 1.0,
+    is_payer: bool = True,
+    n_paths: int | None = 10_000,
+    n_steps_per_year: int = 20,
+    seed: int | None = None,
+    random_type: RandomSequenceType | str = RandomSequenceType.PSEUDO,
+    scramble: bool = True,
+) -> PricingResult:
+    r"""Price a European (cash-settled) swaption under any IR model.
+
+    The swaption grants the right to enter a :math:`T_0`-into-
+    :math:`(T_n - T_0)` payer/pay-fixed or receiver/pay-floating swap. At
+    expiry :math:`T_0` the underlying swap value equals
+    :math:`V(T_0) = (1 - P(T_0, T_n)) - K\,A(T_0)` for the fixed-pay leg, and
+    the option payoff is :math:`\max(\pm V(T_0), 0)`, discounted by the bank
+    account.
+
+    For LGM models the result also carries the exact analytical benchmark
+    (:func:`benchmark_price_swaption`).
+
+    Args:
+        model: An instantiated :class:`~xvasim.models.base.InterestRateModel`
+            or an :class:`~xvasim.models.ir.lgm.LGMParams` parameter dataclass.
+        expiry_yrs: Swaption expiry in years.
+        swap_tenor_yrs: Underlying swap tenor in years.
+        fixed_rate_ann: Annualised fixed rate of the underlying swap :math:`K`.
+        pay_freq_yrs: Fixed-leg payment frequency in years (default 0.5).
+        notional: Notional amount (default: 1.0).
+        is_payer: True for a payer swaption, False for a receiver swaption.
+        n_paths: Number of Monte Carlo simulation paths (default: 10,000).
+            If None, returns the analytical benchmark (LGM models only).
+        n_steps_per_year: Number of simulation steps per year (for Monte Carlo).
+        seed: Random seed for Monte Carlo simulation.
+        random_type: Random sequence generator type (:class:`RandomSequenceType`
+            or str).
+        scramble: If True, applies scrambling to QMC sequences.
+
+    Returns:
+        :class:`PricingResult` containing ``price``, ``std_error``,
+        ``forward_swap_rate``, ``annuity`` and (for LGM models)
+        ``analytical_benchmark_price``.
+    """
+    ir_model = _get_ir_model(model)
+    if expiry_yrs < 0.0:
+        raise ValueError("expiry_yrs must be non-negative.")
+    if swap_tenor_yrs <= 0.0:
+        raise ValueError("swap_tenor_yrs must be strictly positive.")
+    if pay_freq_yrs <= 0.0:
+        raise ValueError("pay_freq_yrs must be strictly positive.")
+
+    n_periods = max(1, round(swap_tenor_yrs / pay_freq_yrs))
+    actual_freq = swap_tenor_yrs / n_periods
+    payment_times = np.array(
+        [expiry_yrs + actual_freq * (k + 1) for k in range(n_periods)],
+        dtype=np.float64,
+    )
+
+    dfs0 = np.array(
+        [float(ir_model.interpolate_discount_factor(t)) for t in payment_times],
+        dtype=np.float64,
+    )
+    p_0_expiry = float(ir_model.interpolate_discount_factor(expiry_yrs))
+    annuity = float(np.sum(actual_freq * dfs0))
+    forward_swap_rate = (p_0_expiry - float(dfs0[-1])) / max(annuity, 1e-18)
+
+    is_lgm = isinstance(ir_model, LGMModel)
+
+    if n_paths is None:
+        if not is_lgm:
+            msg = (
+                "benchmark_price_swaption currently supports LGM models (or "
+                "LGMParams); pass n_paths to use Monte Carlo pricing instead."
+            )
+            raise ValueError(msg)
+        return _lgm_swaption_benchmark(
+            ir_model,
+            expiry_yrs,
+            swap_tenor_yrs,
+            pay_freq_yrs,
+            fixed_rate_ann,
+            notional,
+            is_payer,
+        )
+
+    maturity = float(payment_times[-1])
+    n_steps = max(int(np.ceil(maturity * n_steps_per_year)), 2)
+    sim_times = np.linspace(0.0, maturity, n_steps + 1)
+
+    x_paths = ir_model.simulate_paths(
+        times=sim_times,
+        n_paths=n_paths,
+        random_type=random_type,
+        seed=seed,
+        scramble=scramble,
+    )
+    df_paths = ir_model.discount_path(sim_times, x_paths)
+
+    idx_expiry = int(np.argmin(np.abs(sim_times - expiry_yrs)))
+    x_expiry = x_paths[:, idx_expiry]
+
+    p_at_expiry = np.stack(
+        [
+            ir_model.zero_coupon_bond(expiry_yrs, float(t), x_expiry)
+            for t in payment_times
+        ],
+        axis=1,
+    )
+    annuity_paths = p_at_expiry @ (actual_freq * np.ones(n_periods))
+    swap_value = (1.0 - p_at_expiry[:, -1]) - fixed_rate_ann * annuity_paths
+
+    if is_payer:
+        payoff = np.maximum(swap_value, 0.0)
+    else:
+        payoff = np.maximum(-swap_value, 0.0)
+
+    pv_paths = notional * payoff * df_paths[:, idx_expiry]
+    price_mc = float(np.mean(pv_paths))
+    std_error = float(np.std(pv_paths, ddof=1) / np.sqrt(n_paths))
+
+    result = PricingResult(
+        price=price_mc,
+        std_error=std_error,
+        forward_swap_rate=forward_swap_rate,
+        annuity=annuity,
+        is_payer=is_payer,
+        payment_times_yrs=payment_times,
+    )
+    if is_lgm:
+        benchmark = _lgm_swaption_benchmark(
+            ir_model,
+            expiry_yrs,
+            swap_tenor_yrs,
+            pay_freq_yrs,
+            fixed_rate_ann,
+            notional,
+            is_payer,
+        )
+        result["analytical_benchmark_price"] = float(benchmark["price"])
+    return result
+
+
+def _lgm_state_moments(
+    ir_model: LGMModel, t: float
+) -> tuple[float, float, float, float]:
+    """Return ``(var_x, var_i, cov_ix, psi2)`` for the LGM state pair.
+
+    Under the risk-neutral measure the LGM state ``x(t)`` is Gaussian with
+    mean zero and variance ``zeta(t)``. The joint law of ``x(t)`` and the
+    path integral ``I = int_0^t exp(-kappa*s) x(s) ds`` (which enters the
+    discount factor ``D(0,t) = P(0,t) exp(-I - psi2/2)``, where
+    ``psi2 = int_0^t exp(-2 kappa s) zeta(s) ds``) is bivariate Gaussian
+    with:
+
+    * ``var_x = Var[x(t)]``
+    * ``var_i = Var[I]``
+    * ``cov_ix = Cov[I, x(t)] = exp(-kappa t) int_0^t zeta(s) ds``
+    * ``psi2 = int_0^t exp(-2 kappa s) zeta(s) ds``
+    """
+    t = float(t)
+    if t <= 0.0:
+        return (0.0, 0.0, 0.0, 0.0)
+
+    kappa = ir_model.kappa_ann
+    grid = np.linspace(0.0, t, 601)
+    zeta_vals = np.asarray([ir_model.zeta(float(s)) for s in grid], dtype=np.float64)
+
+    psi1 = float(np.trapezoid(zeta_vals, grid))
+    exp_kt = np.exp(-kappa * grid)
+    psi2 = float(np.trapezoid(zeta_vals * exp_kt**2, grid))
+    var_x = float(zeta_vals[-1])
+    cov_ix = float(np.exp(-kappa * t) * psi1)
+
+    min_vals = np.minimum(grid[:, None], grid[None, :])
+    zeta_min = np.interp(min_vals, grid, zeta_vals)
+    kernel = np.exp(-2.0 * kappa * np.maximum(grid[:, None], grid[None, :])) * zeta_min
+    weights = np.ones_like(grid) * (grid[1] - grid[0])
+    weights[0] *= 0.5
+    weights[-1] *= 0.5
+    var_i = float(np.sum(kernel * np.outer(weights, weights)))
+
+    return (var_x, var_i, cov_ix, psi2)
+
+
+def _lgm_swaption_benchmark(
+    ir_model: LGMModel,
+    expiry_yrs: float,
+    swap_tenor_yrs: float,
+    pay_freq_yrs: float,
+    fixed_rate_ann: float,
+    notional: float,
+    is_payer: bool,
+) -> PricingResult:
+    """Compute the exact swaption benchmark for an LGM model.
+
+    The payoff ``max(+-V(T_0), 0)`` with
+    ``V(T_0) = (1 - P(T_0,T_n)) - K A(T_0)`` is discounted under the
+    risk-neutral measure using the closed-form LGM bond prices
+    ``P(T_0,T_i)(x)`` and the discount factor
+    ``D(0,T_0) = P(0,T_0) exp(-I - psi2/2)``. The pair ``(x(T_0), I)`` is
+    bivariate Gaussian (see :func:`_lgm_state_moments`), so the expectation
+    is evaluated exactly by 2D Gauss-Hermite quadrature.
+    """
+    n_periods = max(1, round(swap_tenor_yrs / pay_freq_yrs))
+    actual_freq = swap_tenor_yrs / n_periods
+    payment_times = np.array(
+        [expiry_yrs + actual_freq * (k + 1) for k in range(n_periods)],
+        dtype=np.float64,
+    )
+    dfs = np.array(
+        [float(ir_model.interpolate_discount_factor(t)) for t in payment_times],
+        dtype=np.float64,
+    )
+    p_0_expiry = float(ir_model.interpolate_discount_factor(expiry_yrs))
+    annuity = float(np.sum(actual_freq * dfs))
+    forward_swap_rate = (p_0_expiry - float(dfs[-1])) / max(annuity, 1e-18)
+
+    normal_vol = 0.0
+    if expiry_yrs > 0.0:
+        zeta = ir_model.zeta(expiry_yrs)
+        kappa = ir_model.kappa_ann
+        if abs(kappa) < 1e-12:
+            h_vals = payment_times.copy()
+            h_expiry = expiry_yrs
+        else:
+            h_vals = (1.0 - np.exp(-kappa * payment_times)) / kappa
+            h_expiry = (1.0 - np.exp(-kappa * expiry_yrs)) / kappa
+        delta_h = h_vals - h_expiry
+        weighted_delta_h = float(np.sum(actual_freq * dfs * delta_h)) / annuity
+        normal_vol = float(np.sqrt(max(zeta * weighted_delta_h**2, 0.0) / expiry_yrs))
+
+    strike = fixed_rate_ann
+    if expiry_yrs <= 0.0:
+        intrinsic = (
+            (forward_swap_rate - strike) if is_payer else (strike - forward_swap_rate)
+        )
+        price = notional * annuity * max(intrinsic, 0.0)
+    else:
+        var_x, var_i, cov_ix, psi2 = _lgm_state_moments(ir_model, expiry_yrs)
+        correlation = min(
+            max(cov_ix / max(np.sqrt(var_x * var_i), 1e-300), -1.0 + 1e-12),
+            1.0 - 1e-12,
+        )
+        nodes, weights = hermgauss(32)
+        z1, z2 = np.meshgrid(nodes, nodes)
+        weight_xy = np.outer(weights, weights).ravel() / np.pi
+        x = z1.ravel() * np.sqrt(2.0 * var_x)
+        i_paths = (cov_ix / var_x) * x + z2.ravel() * np.sqrt(
+            2.0 * var_i * (1.0 - correlation**2)
+        )
+        discount = p_0_expiry * np.exp(-i_paths - 0.5 * psi2)
+        bond_values = np.stack(
+            [ir_model.zero_coupon_bond(expiry_yrs, float(t), x) for t in payment_times],
+            axis=1,
+        )
+        annuity_paths = bond_values @ (actual_freq * np.ones(n_periods))
+        swap_value = (1.0 - bond_values[:, -1]) - strike * annuity_paths
+        if is_payer:
+            payoff = np.maximum(swap_value, 0.0)
+        else:
+            payoff = np.maximum(-swap_value, 0.0)
+        price = notional * float(np.sum(weight_xy * discount * payoff))
+
+    return PricingResult(
+        price=float(price),
+        forward_swap_rate=forward_swap_rate,
+        annuity=annuity,
+        normal_vol_ann=normal_vol,
+        payment_times_yrs=payment_times,
+        is_payer=is_payer,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Public pricing functions: Interest Rate Cap & Floor
+# ---------------------------------------------------------------------------
+
+
+def _lgm_joint_moments(
+    ir_model: LGMModel, x_t: float, i_t: float
+) -> tuple[float, float, float, float]:
+    """Return ``(var_x, var_i, cov_xi, psi2)`` across two LGM times.
+
+    Returns the moments of the bivariate Gaussian pair ``(x(x_t), I(i_t))``
+    where ``x`` is the LGM state at time ``x_t`` and
+    ``I(i_t) = int_0^{i_t} exp(-kappa s) x(s) ds`` enters the discount factor
+    ``D(0, i_t) = P(0, i_t) exp(-I(i_t) - psi2/2)``:
+
+    * ``var_x = Var[x(x_t)] = zeta(x_t)``
+    * ``var_i = Var[I(i_t)]`` (double trapezoid, as
+      :func:`_lgm_state_moments`)
+    * ``cov_xi = Cov[x(x_t), I(i_t)]``
+    * ``psi2 = int_0^{i_t} exp(-2 kappa s) zeta(s) ds``
+
+    The covariance is evaluated as the single integral
+    ``Cov = exp(-kappa*x_t) int_0^{i_t} exp(-2 kappa u) M(min(x_t, u)) du``
+    with ``M(s) = exp(2 kappa s) zeta(s)``.
+    """
+    x_t = float(x_t)
+    i_t = float(i_t)
+    _, var_i, _, psi2 = _lgm_state_moments(ir_model, i_t)
+    var_x = float(ir_model.zeta(x_t)) if x_t > 0.0 else 0.0
+    if i_t <= 0.0:
+        return (var_x, var_i, 0.0, psi2)
+
+    kappa = ir_model.kappa_ann
+    grid = np.linspace(0.0, i_t, 601)
+    zeta_vals = np.asarray([ir_model.zeta(float(s)) for s in grid], dtype=np.float64)
+    m_vals = zeta_vals * np.exp(2.0 * kappa * grid)
+    m_min = np.interp(np.minimum(x_t, grid), grid, m_vals)
+    integrand = np.exp(-kappa * (x_t + 2.0 * grid)) * m_min
+    cov_xi = float(np.trapezoid(integrand, grid))
+    return (var_x, var_i, cov_xi, psi2)
+
+
+def _lgm_caplet_benchmark(
+    ir_model: LGMModel,
+    reset_yrs: float,
+    pay_yrs: float,
+    strike_rate_ann: float,
+    notional: float,
+    is_cap: bool,
+) -> tuple[float, float]:
+    r"""Compute the exact LGM caplet / floorlet value and forward rate.
+
+    A caplet (floorlet) on :math:`[T_0, T_1]` pays at :math:`T_1`
+    :math:`N \tau\,(\pm(L(T_0) - K))^{+}` with
+    :math:`L(T_0) = (1/P(T_0,T_1) - 1)/\tau`. For ``reset_yrs <= 0`` the
+    index rate is a known fixing and the value is deterministic; otherwise
+    the expectation under the model measure is evaluated exactly by 2D
+    Gauss-Hermite quadrature over the bivariate Gaussian pair
+    ``(x(T_0), I(T_1))`` (see :func:`_lgm_joint_moments`).
+
+    Returns:
+        Tuple of ``(price, forward_rate)`` where ``forward_rate`` is the
+        initial-curve forward rate of the underlying index.
+    """
+    tau = pay_yrs - reset_yrs
+    p0_pay = float(ir_model.interpolate_discount_factor(pay_yrs))
+    forward_rate = (1.0 / max(p0_pay, 1e-18) - 1.0) / max(tau, 1e-18)
+
+    if reset_yrs <= 0.0:
+        if is_cap:
+            intrinsic = max(forward_rate - strike_rate_ann, 0.0)
+        else:
+            intrinsic = max(strike_rate_ann - forward_rate, 0.0)
+        price = notional * tau * intrinsic * p0_pay
+        return (float(price), forward_rate)
+
+    var_x, var_i, cov_xi, psi2 = _lgm_joint_moments(ir_model, reset_yrs, pay_yrs)
+    correlation = min(
+        max(cov_xi / max(np.sqrt(var_x * var_i), 1e-300), -1.0 + 1e-12),
+        1.0 - 1e-12,
+    )
+    nodes, weights = hermgauss(32)
+    z1, z2 = np.meshgrid(nodes, nodes)
+    weight_xy = np.outer(weights, weights).ravel() / np.pi
+    x = z1.ravel() * np.sqrt(2.0 * var_x)
+    i_paths = (cov_xi / max(var_x, 1e-300)) * x + z2.ravel() * np.sqrt(
+        2.0 * var_i * (1.0 - correlation**2)
+    )
+    discount = p0_pay * np.exp(-i_paths - 0.5 * psi2)
+    p_c = ir_model.zero_coupon_bond(reset_yrs, pay_yrs, x)
+    libor = (1.0 / np.maximum(p_c, 1e-18) - 1.0) / tau
+    if is_cap:
+        payoff = np.maximum(libor - strike_rate_ann, 0.0)
+    else:
+        payoff = np.maximum(strike_rate_ann - libor, 0.0)
+    price = notional * tau * float(np.sum(weight_xy * discount * payoff))
+    return (float(price), forward_rate)
+
+
+def benchmark_price_cap_floor(
+    model: InterestRateModel | LGMParams,
+    last_maturity_yrs: float,
+    strike_rate_ann: float,
+    direction: str = "cap",
+    notional: float = 1.0,
+    start_yrs: float = 0.0,
+    freq_yrs: float = 0.25,
+) -> PricingResult:
+    r"""Analytical benchmark pricing for an interest rate cap / floor.
+
+    A cap (floor) is a portfolio of caplets (floorlets), each being a
+    call (put) on the realised simple rate :math:`L(T_i)` over
+    :math:`[T_i, T_{i+1}]` with payoff ``N tau (L(T_i) - K)^+`` settled at
+    :math:`T_{i+1}`. For LGM models every caplet is priced exactly by
+    :func:`_lgm_caplet_benchmark` (2D Gauss-Hermite on the bivariate-Gaussian
+    state pair ``(x(T_i), I(T_{i+1}))``); the cap price is the sum of its
+    caplets.
+
+    Args:
+        model: An :class:`~xvasim.models.ir.lgm.LGMModel` or
+            :class:`~xvasim.models.ir.lgm.LGMParams`.
+        last_maturity_yrs: Payment date of the final caplet in years.
+        strike_rate_ann: Annualised strike rate :math:`K`.
+        direction: ``'cap'`` (calls on the index) or ``'floor'`` (puts).
+        notional: Notional amount (default: 1.0).
+        start_yrs: First caplet reset date in years (default 0).
+        freq_yrs: Caplet spacing in years, equal to the index tenor
+            (default 0.25, quarterly).
+
+    Returns:
+        :class:`PricingResult` containing ``price``, ``caplet_prices``,
+        ``caplet_reset_times_yrs``, ``forward_rates`` and ``direction``.
+
+    Raises:
+        ValueError: If the model is not LGM or the inputs are invalid.
+    """
+    ir_model = _get_ir_model(model)
+    is_cap = _resolve_cap_floor_direction(direction)
+    last = float(last_maturity_yrs)
+    start = float(start_yrs)
+    freq = float(freq_yrs)
+    _validate_cap_floor_inputs(last, strike_rate_ann, start, freq)
+
+    if not isinstance(ir_model, LGMModel):
+        msg = (
+            "benchmark_price_cap_floor currently supports LGM models (or "
+            "LGMParams); use price_cap_floor for Monte Carlo pricing instead."
+        )
+        raise ValueError(msg)
+
+    n_periods = max(1, round((last - start) / freq))
+    actual_freq = (last - start) / n_periods
+    times = np.array([start + actual_freq * k for k in range(n_periods + 1)])
+    dfs0 = np.array(
+        [float(ir_model.interpolate_discount_factor(t)) for t in times],
+        dtype=np.float64,
+    )
+    forward_rates = (dfs0[:-1] / np.maximum(dfs0[1:], 1e-18) - 1.0) / actual_freq
+
+    caplet_prices = []
+    total = 0.0
+    for k in range(n_periods):
+        price_k, _ = _lgm_caplet_benchmark(
+            ir_model,
+            float(times[k]),
+            float(times[k + 1]),
+            strike_rate_ann,
+            notional,
+            is_cap,
+        )
+        caplet_prices.append(price_k)
+        total += price_k
+
+    return PricingResult(
+        price=total,
+        caplet_prices=np.asarray(caplet_prices, dtype=np.float64),
+        caplet_reset_times_yrs=times[:-1],
+        caplet_pay_times_yrs=times[1:],
+        forward_rates=forward_rates,
+        direction="cap" if is_cap else "floor",
+        notional=notional,
+    )
+
+
+def price_cap_floor(
+    model: InterestRateModel | LGMParams,
+    last_maturity_yrs: float,
+    strike_rate_ann: float,
+    direction: str = "cap",
+    notional: float = 1.0,
+    start_yrs: float = 0.0,
+    freq_yrs: float = 0.25,
+    n_paths: int | None = 10_000,
+    n_steps_per_year: int = 20,
+    seed: int | None = None,
+    random_type: RandomSequenceType | str = RandomSequenceType.PSEUDO,
+    scramble: bool = True,
+) -> PricingResult:
+    r"""Price an interest rate cap / floor by Monte Carlo under any IR model.
+
+    A cap (floor) on :math:`[T_i, T_{i+1}]` index couples pays at
+    :math:`T_{i+1}` the caplet (floorlet) payoff
+    :math:`N\,\tau\,(L(T_i) - K)^{+}` (:math:`(K - L(T_i))^{+}`) where
+    :math:`L(T_i) = (1/P(T_i,T_{i+1}) - 1)/\tau` is the simple index rate
+    observed at the reset date :math:`T_i`. The first caplet is excluded
+    from the simulation only when its reset date lies at or before today,
+    in which case its rate is a known fixing.
+
+    For LGM models the result also carries the exact analytical benchmark
+    (:func:`benchmark_price_cap_floor`).
+
+    Args:
+        model: An instantiated :class:`~xvasim.models.base.InterestRateModel`
+            or an :class:`~xvasim.models.ir.lgm.LGMParams` parameter dataclass.
+        last_maturity_yrs: Payment date of the final caplet in years.
+        strike_rate_ann: Annualised strike rate :math:`K`.
+        direction: ``'cap'`` raises the index rate, ``'floor'`` decreases it.
+        notional: Notional amount (default: 1.0).
+        start_yrs: First caplet reset date in years (default 0).
+        freq_yrs: Caplet spacing in years, equal to the index tenor
+            (default 0.25, quarterly).
+        n_paths: Number of Monte Carlo simulation paths (default: 10,000).
+            If None, computes the exact analytical price (LGM models only).
+        n_steps_per_year: Number of simulation steps per year (for MC).
+        seed: Random seed for Monte Carlo simulation.
+        random_type: Random sequence generator type (:class:`RandomSequenceType`
+            or str).
+        scramble: If True, applies scrambling to QMC sequences.
+
+    Returns:
+        :class:`PricingResult` containing ``price``, ``std_error``,
+        ``analytical_benchmark_price`` (LGM only), ``caplet_prices``,
+        ``caplet_reset_times_yrs`` and ``forward_rates``.
+
+    Raises:
+        ValueError: If the inputs are invalid.
+    """
+    ir_model = _get_ir_model(model)
+    is_cap = _resolve_cap_floor_direction(direction)
+    last = float(last_maturity_yrs)
+    start = float(start_yrs)
+    freq = float(freq_yrs)
+    _validate_cap_floor_inputs(last, strike_rate_ann, start, freq)
+
+    n_periods = max(1, round((last - start) / freq))
+    actual_freq = (last - start) / n_periods
+    times = np.array([start + actual_freq * k for k in range(n_periods + 1)])
+    dfs0 = np.array(
+        [float(ir_model.interpolate_discount_factor(t)) for t in times],
+        dtype=np.float64,
+    )
+    forward_rates = (dfs0[:-1] / np.maximum(dfs0[1:], 1e-18) - 1.0) / actual_freq
+
+    base_result: dict[str, typing.Any] = {
+        "caplet_reset_times_yrs": times[:-1],
+        "caplet_pay_times_yrs": times[1:],
+        "forward_rates": forward_rates,
+        "direction": "cap" if is_cap else "floor",
+        "notional": notional,
+    }
+
+    is_lgm = isinstance(ir_model, LGMModel)
+
+    def _caplet_price_k(
+        reset: float,
+        pay: float,
+        index_rate: np.ndarray,
+        df_pay: np.ndarray,
+    ) -> np.ndarray:
+        if is_cap:
+            payoff = np.maximum(index_rate - strike_rate_ann, 0.0)
+        else:
+            payoff = np.maximum(strike_rate_ann - index_rate, 0.0)
+        return notional * actual_freq * payoff * df_pay
+
+    if n_paths is None:
+        if not is_lgm:
+            msg = (
+                "Analytical cap/floor pricing currently supports LGM models "
+                "(or LGMParams); pass n_paths to use Monte Carlo pricing "
+                "instead."
+            )
+            raise ValueError(msg)
+        caplet_prices = []
+        total = 0.0
+        for k in range(n_periods):
+            price_k, _ = _lgm_caplet_benchmark(
+                ir_model,
+                float(times[k]),
+                float(times[k + 1]),
+                strike_rate_ann,
+                notional,
+                is_cap,
+            )
+            caplet_prices.append(price_k)
+            total += price_k
+        base_result["caplet_prices"] = np.asarray(caplet_prices, dtype=np.float64)
+        return PricingResult(price=total, **base_result)
+
+    n_steps = max(int(np.ceil(last * n_steps_per_year)), 2)
+    sim_times = np.linspace(0.0, last, n_steps + 1)
+    x_paths = ir_model.simulate_paths(
+        times=sim_times,
+        n_paths=n_paths,
+        random_type=random_type,
+        seed=seed,
+        scramble=scramble,
+    )
+    df_paths = ir_model.discount_path(sim_times, x_paths)
+
+    idx_pay = [int(np.argmin(np.abs(sim_times - float(t)))) for t in times[1:]]
+    pv_paths = np.zeros(n_paths, dtype=np.float64)
+    caplet_pv = np.zeros(n_periods, dtype=np.float64)
+    for k in range(n_periods):
+        reset = float(times[k])
+        pay = float(times[k + 1])
+        if reset <= 0.0:
+            index_rate = np.full(n_paths, forward_rates[k], dtype=np.float64)
+            contrib = _caplet_price_k(reset, pay, index_rate, np.full(n_paths, 1.0))
+            contrib = contrib * float(dfs0[k + 1])
+        else:
+            idx_reset = int(np.argmin(np.abs(sim_times - reset)))
+            p_mat = ir_model.zero_coupon_bond(reset, pay, x_paths[:, idx_reset])
+            index_rate = (1.0 / np.maximum(p_mat, 1e-18) - 1.0) / actual_freq
+            contrib = _caplet_price_k(
+                reset, pay, index_rate, df_paths[:, idx_pay[k]]
+            )
+        pv_paths += contrib
+        caplet_pv[k] = float(np.mean(contrib))
+
+    price_mc = float(np.mean(pv_paths))
+    std_error = float(np.std(pv_paths, ddof=1) / np.sqrt(n_paths))
+    base_result["caplet_prices"] = caplet_pv
+
+    result = PricingResult(
+        price=price_mc,
+        std_error=std_error,
+        **base_result,
+    )
+    if is_lgm:
+        total = 0.0
+        for k in range(n_periods):
+            price_k, _ = _lgm_caplet_benchmark(
+                ir_model,
+                float(times[k]),
+                float(times[k + 1]),
+                strike_rate_ann,
+                notional,
+                is_cap,
+            )
+            total += price_k
+        result["analytical_benchmark_price"] = total
+    return result
+
+
+def _resolve_cap_floor_direction(direction: str) -> bool:
+    """Resolve a cap/floor ``direction`` string to the cap flag."""
+    if isinstance(direction, str):
+        resolved = direction.strip().lower()
+        if resolved not in ("cap", "floor"):
+            msg = f"direction must be 'cap' or 'floor', got {direction!r}"
+            raise ValueError(msg)
+        return resolved == "cap"
+    msg = f"direction must be a str, got {type(direction).__name__}"
+    raise TypeError(msg)
+
+
+def _validate_cap_floor_inputs(
+    last_maturity_yrs: float,
+    strike_rate_ann: float,
+    start_yrs: float,
+    freq_yrs: float,
+) -> None:
+    """Validate the shared cap/floor pricing inputs."""
+    if last_maturity_yrs <= start_yrs:
+        raise ValueError(
+            "last_maturity_yrs must be strictly greater than start_yrs."
+        )
+    if strike_rate_ann < 0.0:
+        raise ValueError("strike_rate_ann must be non-negative.")
+    if start_yrs < 0.0:
+        raise ValueError("start_yrs must be non-negative.")
+    if freq_yrs <= 0.0:
+        raise ValueError("freq_yrs must be strictly positive.")
+
+
+# ---------------------------------------------------------------------------
+# Public pricing functions: STIR Interest Rate Future
+# ---------------------------------------------------------------------------
+
+
+def benchmark_price_stir_future(
+    model: InterestRateModel | LGMParams,
+    maturity_yrs: float,
+    index_tenor_yrs: float = 0.25,
+    notional: float = 1.0,
+) -> PricingResult:
+    r"""Analytical benchmark pricing for a STIR (short-term) rate future.
+
+    A STIR future on the :math:`\tau`-year index :math:`[T, T+\tau]` quotes
+    :math:`100\,(1 - 1/T\sum_{i} L(T_i))`; at valuation date the future price
+    is :math:`\texttt{future} = 100\,(1 - E[L])` under the model measure,
+    where :math:`L = (1/P(T,T+\tau) - 1)/\tau` is the realised simple index
+    rate. For LGM models ``P(T,T+\tau)(x)`` is available in closed form, so
+    :math:`E[L]` is evaluated exactly by 1D Gauss-Hermite quadrature over
+    ``x(T) ~ N(0, zeta(T))``. The reported convexity adjustment is
+    ``E[L] - F(0;T,T+tau)`` with ``F`` the initial-curve forward rate.
+
+    Args:
+        model: An :class:`~xvasim.models.ir.lgm.LGMModel` or
+            :class:`~xvasim.models.ir.lgm.LGMParams`.
+        maturity_yrs: Future maturity / index fixing date :math:`T` in years.
+        index_tenor_yrs: Index tenor :math:`\tau` in years (default 0.25).
+        notional: Futures notional (multiplies the P&L per index point).
+
+    Returns:
+        :class:`PricingResult` containing ``price`` (futures quote in points),
+        ``expected_rate_ann``, ``forward_rate_ann`` and
+        ``convexity_adjustment_ann``.
+
+    Raises:
+        ValueError: If the model is not LGM or the inputs are invalid.
+    """
+    ir_model = _get_ir_model(model)
+    maturity = float(maturity_yrs)
+    tenor = float(index_tenor_yrs)
+    if maturity < 0.0:
+        raise ValueError("maturity_yrs must be non-negative.")
+    if tenor <= 0.0:
+        raise ValueError("index_tenor_yrs must be strictly positive.")
+
+    if not isinstance(ir_model, LGMModel):
+        msg = (
+            "benchmark_price_stir_future currently supports LGM models (or "
+            "LGMParams); use price_stir_future for Monte Carlo pricing instead."
+        )
+        raise ValueError(msg)
+
+    p0_mat = float(ir_model.interpolate_discount_factor(maturity))
+    p0_end = float(ir_model.interpolate_discount_factor(maturity + tenor))
+    forward_rate = (p0_mat / max(p0_end, 1e-18) - 1.0) / tenor
+
+    if maturity <= 0.0:
+        expected_rate = forward_rate
+    else:
+        var_x = float(ir_model.zeta(maturity))
+        nodes, weights = hermgauss(32)
+        x = nodes * np.sqrt(2.0 * var_x)
+        p_c = ir_model.zero_coupon_bond(maturity, maturity + tenor, x)
+        libor = (1.0 / np.maximum(p_c, 1e-18) - 1.0) / tenor
+        expected_rate = float(np.sum((weights / np.sqrt(np.pi)) * libor))
+
+    price = 100.0 * (1.0 - expected_rate)
+    return PricingResult(
+        price=price,
+        expected_rate_ann=expected_rate,
+        forward_rate_ann=forward_rate,
+        convexity_adjustment_ann=expected_rate - forward_rate,
+        maturity_yrs=maturity,
+        index_tenor_yrs=tenor,
+        notional=notional,
+    )
+
+
+def price_stir_future(
+    model: InterestRateModel | LGMParams,
+    maturity_yrs: float,
+    index_tenor_yrs: float = 0.25,
+    notional: float = 1.0,
+    n_paths: int | None = 10_000,
+    n_steps_per_year: int = 20,
+    seed: int | None = None,
+    random_type: RandomSequenceType | str = RandomSequenceType.PSEUDO,
+    scramble: bool = True,
+) -> PricingResult:
+    r"""Price a STIR (short-term) rate future by Monte Carlo under any IR model.
+
+    The future price is the model-measure expectation of the index quote,
+    :math:`\texttt{future} = 100\,(1 - E[L])`, with
+    :math:`L = (1/P(T,T+\tau) - 1)/\tau` evaluated from the simulated path
+    states at :math:`T`. No discounting applies (daily mark-to-market), so
+    the Monte Carlo estimator is the plain path average of ``L``.
+
+    For LGM models the result also carries the exact analytical benchmark
+    (:func:`benchmark_price_stir_future`).
+
+    Args:
+        model: An instantiated :class:`~xvasim.models.base.InterestRateModel`
+            or an :class:`~xvasim.models.ir.lgm.LGMParams` parameter dataclass.
+        maturity_yrs: Future maturity / index fixing date :math:`T` in years.
+        index_tenor_yrs: Index tenor :math:`\tau` in years (default 0.25).
+        notional: Futures notional (multiplies the P&L per index point).
+        n_paths: Number of Monte Carlo simulation paths (default: 10,000).
+            If None, computes the exact analytical price (LGM models only).
+        n_steps_per_year: Number of simulation steps per year (for MC).
+        seed: Random seed for Monte Carlo simulation.
+        random_type: Random sequence generator type (:class:`RandomSequenceType`
+            or str).
+        scramble: If True, applies scrambling to QMC sequences.
+
+    Returns:
+        :class:`PricingResult` containing ``price`` (futures quote in points),
+        ``std_error``, ``expected_rate_ann``, ``forward_rate_ann``,
+        ``convexity_adjustment_ann`` and (for LGM models)
+        ``analytical_benchmark_price``.
+
+    Raises:
+        ValueError: If the inputs are invalid.
+    """
+    ir_model = _get_ir_model(model)
+    maturity = float(maturity_yrs)
+    tenor = float(index_tenor_yrs)
+    if maturity < 0.0:
+        raise ValueError("maturity_yrs must be non-negative.")
+    if tenor <= 0.0:
+        raise ValueError("index_tenor_yrs must be strictly positive.")
+
+    p0_mat = float(ir_model.interpolate_discount_factor(maturity))
+    p0_end = float(ir_model.interpolate_discount_factor(maturity + tenor))
+    forward_rate = (p0_mat / max(p0_end, 1e-18) - 1.0) / tenor
+    is_lgm = isinstance(ir_model, LGMModel)
+
+    if maturity <= 0.0 or n_paths is None:
+        if n_paths is None and not is_lgm:
+            msg = (
+                "Analytical STIR pricing currently supports LGM models (or "
+                "LGMParams); pass n_paths to use Monte Carlo pricing instead."
+            )
+            raise ValueError(msg)
+        if maturity <= 0.0:
+            expected_rate = forward_rate
+        elif isinstance(ir_model, LGMModel):
+            var_x = float(ir_model.zeta(maturity))
+            nodes, weights = hermgauss(32)
+            x = nodes * np.sqrt(2.0 * var_x)
+            p_c = ir_model.zero_coupon_bond(maturity, maturity + tenor, x)
+            libor = (1.0 / np.maximum(p_c, 1e-18) - 1.0) / tenor
+            expected_rate = float(np.sum((weights / np.sqrt(np.pi)) * libor))
+        else:
+            expected_rate = forward_rate
+        price = 100.0 * (1.0 - expected_rate)
+        base_result: dict[str, typing.Any] = {
+            "expected_rate_ann": expected_rate,
+            "forward_rate_ann": forward_rate,
+            "convexity_adjustment_ann": 0.0,
+            "maturity_yrs": maturity,
+            "index_tenor_yrs": tenor,
+            "notional": notional,
+        }
+        if is_lgm:
+            base_result["analytical_benchmark_price"] = price
+        return PricingResult(price=price, std_error=0.0, **base_result)
+
+    horizon = maturity + tenor
+    n_steps = max(int(np.ceil(horizon * n_steps_per_year)), 2)
+    sim_times = np.linspace(0.0, horizon, n_steps + 1)
+    x_paths = ir_model.simulate_paths(
+        times=sim_times,
+        n_paths=n_paths,
+        random_type=random_type,
+        seed=seed,
+        scramble=scramble,
+    )
+    idx_mat = int(np.argmin(np.abs(sim_times - maturity)))
+    p_mat = ir_model.zero_coupon_bond(maturity, maturity + tenor, x_paths[:, idx_mat])
+    l_paths = (1.0 / np.maximum(p_mat, 1e-18) - 1.0) / tenor
+
+    expected_rate = float(np.mean(l_paths))
+    std_error_rate = float(np.std(l_paths, ddof=1) / np.sqrt(n_paths))
+    price = 100.0 * (1.0 - expected_rate)
+    std_error = 100.0 * std_error_rate
+
+    result = PricingResult(
+        price=price,
+        std_error=std_error,
+        expected_rate_ann=expected_rate,
+        forward_rate_ann=forward_rate,
+        convexity_adjustment_ann=expected_rate - forward_rate,
+        maturity_yrs=maturity,
+        index_tenor_yrs=tenor,
+        notional=notional,
+    )
+    if is_lgm:
+        bench = benchmark_price_stir_future(
+            model=ir_model,
+            maturity_yrs=maturity,
+            index_tenor_yrs=tenor,
+            notional=notional,
+        )
+        result["analytical_benchmark_price"] = float(bench["price"])
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Public pricing functions: Credit Default Swap (CDS)
+# ---------------------------------------------------------------------------
+
+
+def _get_credit_model(model: CreditModel | CIRHazardRateParams) -> CreditModel:
+    """Wrap CIRHazardRateParams in a CIRHazardRateModel if necessary."""
+    if isinstance(model, CreditModel):
+        return model
+    elif isinstance(model, CIRHazardRateParams):
+        return CIRHazardRateModel(model)
+    else:
+        msg = (
+            f"model must be a CreditModel or CIRHazardRateParams, "
+            f"got {type(model).__name__}"
+        )
+        raise TypeError(msg)
+
+
+def benchmark_price_credit_default_swap(
+    model: CreditModel | CIRHazardRateParams,
+    rate_model: InterestRateModel | LGMParams | None = None,
+    recovery_rate: float = 0.4,
+    maturity_yrs: float = 5.0,
+    coupon_rate_ann: float | None = None,
+    pay_freq_yrs: float = 0.25,
+    notional: float = 1.0,
+    is_buyer: bool = True,
+) -> PricingResult:
+    r"""Analytical benchmark pricing for a single-name Credit Default Swap (CDS).
+
+    Defaults are monitored on the premium grid :math:`t_1, \dots, t_n`; when a
+    default occurs within period :math:`[t_{i-1}, t_i]` the protection leg pays
+    :math:`\text{LGD} = 1-R` at :math:`t_i` and no premium is accrued for that
+    period. The values today are
+
+    .. math::
+        V_{\text{prot}} = \text{LGD}\sum_i
+            (Q(t_{i-1}) - Q(t_i))\,P(0,t_i),
+        \qquad
+        V_{\text{prem}} = K\sum_i Q(t_i)\,\tau\,P(0,t_i).
+
+    When *coupon_rate_ann* is None, the par spread (fair running coupon)
+    :math:`K^* = V_{\text{prot}} / \sum_i Q(t_i)\tau P(0,t_i)` is returned.
+
+    Args:
+        model: An instantiated :class:`~xvasim.models.base.CreditModel`
+            (e.g. :class:`~xvasim.models.credit.CIRHazardRateModel`) or
+            :class:`~xvasim.models.credit.CIRHazardRateParams`.
+        rate_model: An instantiated
+            :class:`~xvasim.models.base.InterestRateModel` or
+            :class:`~xvasim.models.ir.lgm.LGMParams` used for discounting.
+            If None, discounting is flat at a zero rate.
+        recovery_rate: Recovery rate :math:`R` (decimal, default 0.4).
+        maturity_yrs: CDS maturity in years.
+        coupon_rate_ann: Annualised running (premium) coupon :math:`K`. If None,
+            the par spread is computed and the price is 0.
+        pay_freq_yrs: Premium payment frequency in years (default 0.25).
+        notional: Notional amount (default: 1.0).
+        is_buyer: True for buying protection (paying premium).
+
+    Returns:
+        :class:`PricingResult` containing ``price``, ``fair_spread_ann``,
+        ``protection_leg_pv``, ``premium_leg_pv``, ``survival_probabilities``
+        and ``discount_factors``.
+    """
+    return price_credit_default_swap(
+        model=model,
+        rate_model=rate_model,
+        recovery_rate=recovery_rate,
+        maturity_yrs=maturity_yrs,
+        coupon_rate_ann=coupon_rate_ann,
+        pay_freq_yrs=pay_freq_yrs,
+        notional=notional,
+        is_buyer=is_buyer,
+        n_paths=None,
+    )
+
+
+def price_credit_default_swap(
+    model: CreditModel | CIRHazardRateParams,
+    rate_model: InterestRateModel | LGMParams | None = None,
+    recovery_rate: float = 0.4,
+    maturity_yrs: float = 5.0,
+    coupon_rate_ann: float | None = None,
+    pay_freq_yrs: float = 0.25,
+    notional: float = 1.0,
+    is_buyer: bool = True,
+    n_paths: int | None = 10_000,
+    seed: int | None = None,
+    random_type: RandomSequenceType | str = RandomSequenceType.PSEUDO,
+    scramble: bool = True,
+) -> PricingResult:
+    r"""Price a single-name Credit Default Swap (CDS) on any modular CreditModel.
+
+    The protection buyer pays a running premium :math:`K` on the surviving
+    notional and receives :math:`\text{LGD} = 1-R` in case of default. Default
+    times are sampled from the model's survival curve
+    :math:`Q(t) = P_{\text{surv}}(0,t)`.
+
+    Args:
+        model: An instantiated :class:`~xvasim.models.base.CreditModel`
+            (e.g. :class:`~xvasim.models.credit.CIRHazardRateModel`) or
+            :class:`~xvasim.models.credit.CIRHazardRateParams`.
+        rate_model: An instantiated
+            :class:`~xvasim.models.base.InterestRateModel` or
+            :class:`~xvasim.models.ir.lgm.LGMParams` used for discounting.
+            If None, discounting is flat at a zero rate.
+        recovery_rate: Recovery rate :math:`R` (decimal, default 0.4).
+        maturity_yrs: CDS maturity in years.
+        coupon_rate_ann: Annualised running (premium) coupon :math:`K`. If None,
+            the par spread is computed and the price is 0.
+        pay_freq_yrs: Premium payment frequency in years (default 0.25).
+        notional: Notional amount (default: 1.0).
+        is_buyer: True for buying protection (paying premium), False for
+            selling protection.
+        n_paths: Number of Monte Carlo simulation paths (default: 10,000).
+            If None, computes the exact analytical price from the survival
+            and discount curves.
+        seed: Random seed for Monte Carlo simulation.
+        random_type: Random sequence generator type (:class:`RandomSequenceType`
+            or str).
+        scramble: If True, applies scrambling to QMC sequences.
+
+    Returns:
+        :class:`PricingResult` containing ``price``, ``std_error``,
+        ``analytical_benchmark_price``, ``fair_spread_ann``,
+        ``protection_leg_pv``, ``premium_leg_pv``, ``survival_probabilities``
+        and ``discount_factors``.
+    """
+    credit_model = _get_credit_model(model)
+    ir_model = _get_ir_model(rate_model) if rate_model is not None else None
+
+    if not 0.0 <= recovery_rate < 1.0:
+        raise ValueError("recovery_rate must satisfy 0 <= recovery_rate < 1")
+    if maturity_yrs <= 0.0:
+        raise ValueError("maturity_yrs must be strictly positive.")
+    if pay_freq_yrs <= 0.0:
+        raise ValueError("pay_freq_yrs must be strictly positive.")
+    if coupon_rate_ann is not None and coupon_rate_ann < 0.0:
+        raise ValueError("coupon_rate_ann must be non-negative.")
+
+    lgd = 1.0 - recovery_rate
+    pay_times = _generate_swap_schedule(maturity_yrs, None, pay_freq_yrs)
+    n_periods = len(pay_times)
+    tau = float(pay_times[0])
+
+    survival = credit_model.survival_probability(pay_times)
+    q_prev = np.concatenate((np.array([1.0]), survival[:-1]))
+
+    if ir_model is not None:
+        dfs = np.array(
+            [float(ir_model.interpolate_discount_factor(t)) for t in pay_times],
+            dtype=np.float64,
+        )
+    else:
+        dfs = np.ones(n_periods, dtype=np.float64)
+
+    protection_leg = lgd * float(np.sum((q_prev - survival) * dfs))
+    premium_annuity = float(np.sum(survival * tau * dfs))
+
+    if coupon_rate_ann is None:
+        coupon = protection_leg / max(premium_annuity, 1e-18)
+        premium_leg = protection_leg
+        price_analytical = 0.0
+    else:
+        coupon = coupon_rate_ann
+        premium_leg = coupon * premium_annuity
+        net = protection_leg - premium_leg
+        price_analytical = net if is_buyer else -net
+
+    base_result: dict[str, typing.Any] = {
+        "fair_spread_ann": float(coupon),
+        "protection_leg_pv": float(notional * protection_leg),
+        "premium_leg_pv": float(notional * premium_leg),
+        "survival_probabilities": survival,
+        "discount_factors": dfs,
+        "payment_times_yrs": pay_times,
+        "coupon_rate_ann": float(coupon),
+        "analytical_benchmark_price": float(notional * price_analytical),
+    }
+
+    if n_paths is None or coupon_rate_ann is None:
+        return PricingResult(price=float(notional * price_analytical), **base_result)
+
+    # Monte Carlo default-time sampling from the survival curve
+    z_draws = generate_normal_draws(
+        n_paths=n_paths,
+        dimension=1,
+        random_type=random_type,
+        seed=seed,
+        scramble=scramble,
+    ).reshape(-1)
+    u_draws = np.clip(norm.cdf(z_draws), 1e-15, 1.0 - 1e-15)
+
+    q_asc = survival[::-1]
+    count_below = np.sum(q_asc[None, :] < u_draws[:, None], axis=1)
+    default_idx = n_periods - count_below
+
+    period_indices = np.arange(n_periods)
+    premium_paid = default_idx[:, None] > period_indices[None, :]
+    default_here = default_idx[:, None] == period_indices[None, :]
+
+    npv_paths = (
+        -coupon * tau * np.sum(premium_paid * dfs[None, :], axis=1)
+        + lgd * np.sum(default_here * dfs[None, :], axis=1)
+    )
+    npv_paths = npv_paths * notional
+    if not is_buyer:
+        npv_paths = -npv_paths
+
+    price_mc = float(np.mean(npv_paths))
+    std_error = float(np.std(npv_paths, ddof=1) / np.sqrt(n_paths))
+
+    return PricingResult(price=price_mc, std_error=std_error, **base_result)
 
 def benchmark_price_cross_currency_swap(
     model: TwoCurrencyFXModel | FXModel,

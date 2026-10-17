@@ -2,8 +2,9 @@
 
 This module implements Credit Valuation Adjustment (CVA), Debit Valuation
 Adjustment (DVA), Funding Valuation Adjustment (FVA), Capital Valuation
-Adjustment (KVA), and Marginal Funding Valuation Adjustment (MVA)
-aggregation along with credit spread calibration.  It supports pluggable
+Adjustment (KVA), Marginal Funding Valuation Adjustment (MVA), and
+Collateral Valuation Adjustment (COLVA) aggregation along with credit
+spread calibration.  It supports pluggable
 credit / hazard-rate models (:class:`~xvasim.models.base.CreditModel`,
 such as :class:`~xvasim.models.credit.CIRHazardRateModel`) and provides
 path-wise Monte Carlo XVA calculation with memory chunking and Numexpr
@@ -19,7 +20,8 @@ Public API
   funding cost (FCA) and symmetric funding benefit (FBA) legs.
 - :func:`compute_kva` — Capital Valuation Adjustment (regulatory capital cost).
 - :func:`compute_mva` — Marginal Funding Valuation Adjustment (IM funding cost).
-- :func:`compute_total_xva` — single-pass CVA+DVA+FVA+KVA+MVA aggregator.
+- :func:`compute_colva` — Collateral Valuation Adjustment (CSA funding cost/benefit).
+- :func:`compute_total_xva` — single-pass CVA+DVA+FVA+KVA+MVA+COLVA aggregator.
 - :func:`compute_exposure_profile` — counterparty EE, EPE, NE, and PFE metrics.
 - :func:`compute_marginal_pd` — marginal default probabilities from spreads.
 
@@ -48,6 +50,7 @@ except Exception:  # pragma: no cover
 
 __all__ = [
     "CIRHazardRateParams",
+    "compute_colva",
     "compute_cva",
     "compute_cva_chunked",
     "compute_dva",
@@ -651,6 +654,104 @@ def compute_mva(
 
 
 # ---------------------------------------------------------------------------
+# COLVA — Collateral Valuation Adjustment
+# ---------------------------------------------------------------------------
+
+
+def compute_colva(
+    collateral_balance: np.ndarray,
+    time_steps_yrs: np.ndarray,
+    discount_factor: np.ndarray,
+    funding_spread_ann: float,
+    collateral_rate_ann: float = 0.0,
+    chunk_size: int | None = None,
+    use_numexpr: bool = True,
+) -> dict[str, float]:
+    r"""Calculate the Collateral Valuation Adjustment (COLVA).
+
+    COLVA captures the funding cost (or benefit) of the collateral balance
+    posted or received under a Credit Support Annex (CSA). Let
+    :math:`C_{i,j}` be the signed collateral balance from the firm's
+    perspective (positive when the firm **holds** collateral received from
+    the counterparty, negative when the firm has **posted** collateral):
+
+    .. math::
+        \text{COLVA} = \frac{1}{N_{\text{paths}}}
+        \sum_{i=1}^{N_{\text{paths}}}
+        \sum_{j=1}^{N_{\text{dates}}}
+        \bigl(f_{\text{fund}} - r_{\text{coll}}\bigr)\;
+        \bigl(-C_{i,j}\bigr)\;D_{i,j}\;\Delta t_j
+
+    where :math:`f_{\text{fund}}` is the firm's unsecured funding spread and
+    :math:`r_{\text{coll}}` the collateral remuneration rate. The formula is
+    reported with a **cost-positive** sign (consistent with CVA/FVA/KVA/MVA):
+    funding posted collateral is a cost while holding received collateral is a
+    funding benefit. The net COLVA decomposes into two legs:
+
+    - ``colva_funding`` — funding-spread leg
+      :math:`\frac{1}{N}\sum f_{\text{fund}}(-C)D\Delta t`.
+    - ``colva_remuneration`` — collateral remuneration leg
+      :math:`\frac{1}{N}\sum (-r_{\text{coll}})(-C)D\Delta t`.
+
+    so that ``colva == colva_funding + colva_remuneration``.
+
+    Args:
+        collateral_balance: 2-D array of shape ``(n_paths, n_dates)`` with the
+            signed collateral balance (positive = held by the firm).
+        time_steps_yrs: 1-D array of shape ``(n_dates,)`` with the time-step
+            sizes in years (Δt).
+        discount_factor: Array of shape ``(n_paths, n_dates)`` or ``(n_dates,)``
+            with risk-free discount factors.
+        funding_spread_ann: Annualised unsecured funding spread (decimal).
+        collateral_rate_ann: Annualised collateral remuneration rate over the
+            funding benchmark (decimal). Default 0.0.
+        chunk_size: Optional batch size for memory-efficient chunked evaluation.
+        use_numexpr: If True and Numexpr is available, accelerates evaluation.
+
+    Returns:
+        Dictionary with keys ``"colva"``, ``"colva_funding"``, and
+        ``"colva_remuneration"``.
+    """
+    coll_arr = np.asarray(collateral_balance, dtype=np.float64)
+    n_paths = coll_arr.shape[0]
+
+    if n_paths == 0:
+        return {"colva": 0.0, "colva_funding": 0.0, "colva_remuneration": 0.0}
+
+    dt_arr = np.asarray(time_steps_yrs, dtype=np.float64)
+    df_arr = np.asarray(discount_factor, dtype=np.float64)
+    f_fund = funding_spread_ann
+    r_coll = collateral_rate_ann
+
+    # net_posted = -C: positive when the firm posts collateral (a cost).
+    net_posted = -coll_arr
+
+    if use_numexpr and HAS_NUMEXPR and _ne is not None:
+        fund_expr = _ne.evaluate("net_posted * f_fund * df_arr * dt_arr")
+        rem_expr = _ne.evaluate("net_posted * (-r_coll) * df_arr * dt_arr")
+    else:
+        fund_expr = net_posted * f_fund * df_arr * dt_arr
+        rem_expr = net_posted * (-r_coll) * df_arr * dt_arr
+
+    def _leg_average(leg_expr: np.ndarray) -> float:
+        if chunk_size is not None and chunk_size > 0 and chunk_size < n_paths:
+            leg_sum = 0.0
+            for start_idx in range(0, n_paths, chunk_size):
+                end_idx = min(start_idx + chunk_size, n_paths)
+                leg_sum += float(np.sum(leg_expr[start_idx:end_idx]))
+            return leg_sum / n_paths
+        return float(np.sum(leg_expr) / n_paths)
+
+    fund_val = _leg_average(fund_expr)
+    rem_val = _leg_average(rem_expr)
+    return {
+        "colva": fund_val + rem_val,
+        "colva_funding": fund_val,
+        "colva_remuneration": rem_val,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Total XVA — Single-pass aggregator
 # ---------------------------------------------------------------------------
 
@@ -669,10 +770,12 @@ def compute_total_xva(
     regulatory_lgd: float = 0.75,
     im_scaling: float = 1.0,
     im_percentile: float = 99.0,
+    collateral_balance: np.ndarray | None = None,
+    collateral_rate_ann: float = 0.0,
     chunk_size: int | None = None,
     use_numexpr: bool = True,
 ) -> dict[str, float]:
-    r"""Compute CVA, DVA, FVA, KVA, and MVA in a single pass over the
+    r"""Compute CVA, DVA, FVA, KVA, MVA, and COLVA in a single pass over the
     exposure matrix.
 
     This is significantly more efficient than calling each XVA function
@@ -698,13 +801,20 @@ def compute_total_xva(
         regulatory_lgd: Regulatory loss given default (decimal).
         im_scaling: Scaling factor for initial margin (default 1.0).
         im_percentile: Percentile confidence level for PFE-based IM (default 99.0).
+        collateral_balance: Optional 2-D array of shape ``(n_paths, n_dates)``
+            with the signed collateral balance (positive = held by the firm).
+            When None (default), COLVA is not computed and its keys are 0.0.
+        collateral_rate_ann: Annualised collateral remuneration rate over the
+            funding benchmark (decimal), used only when *collateral_balance* is
+            provided. Default 0.0.
         chunk_size: Optional batch size for memory-efficient chunked evaluation.
         use_numexpr: If True and Numexpr is available, accelerates evaluation.
 
     Returns:
         Dictionary with keys ``"cva"``, ``"dva"``, ``"fca"``, ``"fba"``,
-        ``"fva"``, ``"kva"``, ``"mva"``, and ``"total_xva"``
-        (= CVA − DVA + FVA + KVA + MVA).
+        ``"fva"``, ``"kva"``, ``"mva"``, ``"colva"``, ``"colva_funding"``,
+        ``"colva_remuneration"``, and ``"total_xva"``
+        (= CVA − DVA + FVA + KVA + MVA + COLVA).
     """
     exp_arr = np.asarray(exposure, dtype=np.float64)
     n_paths = exp_arr.shape[0]
@@ -718,6 +828,9 @@ def compute_total_xva(
             "fva": 0.0,
             "kva": 0.0,
             "mva": 0.0,
+            "colva": 0.0,
+            "colva_funding": 0.0,
+            "colva_remuneration": 0.0,
             "total_xva": 0.0,
         }
 
@@ -725,6 +838,12 @@ def compute_total_xva(
     df_arr = np.asarray(discount_factor, dtype=np.float64)
     cp_pd = np.asarray(counterparty_marginal_pd, dtype=np.float64)
     own_pd = np.asarray(own_marginal_pd, dtype=np.float64)
+
+    net_posted = (
+        None
+        if collateral_balance is None
+        else -np.asarray(collateral_balance, dtype=np.float64)
+    )
 
     pos_exp = np.maximum(exp_arr, 0.0)
     neg_exp = np.maximum(-exp_arr, 0.0)
@@ -740,6 +859,8 @@ def compute_total_xva(
     fba_sum = 0.0
     kva_sum = 0.0
     mva_sum = 0.0
+    colva_fund_sum = 0.0
+    colva_rem_sum = 0.0
 
     cp_lgd = counterparty_lgd
     o_lgd = own_lgd
@@ -747,6 +868,7 @@ def compute_total_xva(
     f_deposit = funding_spread_deposit_ann
     c_reg = capital_charge_ann
     lgd_reg = regulatory_lgd
+    r_coll = collateral_rate_ann
 
     if use_numexpr and HAS_NUMEXPR and _ne is not None:
         for start_idx in range(0, n_paths, chunk_size or n_paths):
@@ -788,6 +910,18 @@ def compute_total_xva(
                     "sum(im_chunk * df_chunk * dt_arr * f_borrow)"
                 )
             )
+            if net_posted is not None:
+                np_chunk = net_posted[start_idx:end_idx]
+                colva_fund_sum += float(
+                    _ne.evaluate(
+                        "sum(np_chunk * f_borrow * df_chunk * dt_arr)"
+                    )
+                )
+                colva_rem_sum += float(
+                    _ne.evaluate(
+                        "sum(np_chunk * (-r_coll) * df_chunk * dt_arr)"
+                    )
+                )
 
     else:
         for start_idx in range(0, n_paths, chunk_size or n_paths):
@@ -817,6 +951,14 @@ def compute_total_xva(
             mva_sum += float(np.sum(
                 im_chunk * df_chunk * dt_arr * f_borrow
             ))
+            if net_posted is not None:
+                np_chunk = net_posted[start_idx:end_idx]
+                colva_fund_sum += float(np.sum(
+                    np_chunk * f_borrow * df_chunk * dt_arr
+                ))
+                colva_rem_sum += float(np.sum(
+                    np_chunk * (-r_coll) * df_chunk * dt_arr
+                ))
 
     inv_n = 1.0 / n_paths
     cva_val = cva_sum * inv_n
@@ -826,7 +968,10 @@ def compute_total_xva(
     fva_val = fca_val + fba_val
     kva_val = kva_sum * inv_n
     mva_val = mva_sum * inv_n
-    total = cva_val - dva_val + fva_val + kva_val + mva_val
+    colva_fund_val = colva_fund_sum * inv_n
+    colva_rem_val = colva_rem_sum * inv_n
+    colva_val = colva_fund_val + colva_rem_val
+    total = cva_val - dva_val + fva_val + kva_val + mva_val + colva_val
 
     return {
         "cva": cva_val,
@@ -836,6 +981,9 @@ def compute_total_xva(
         "fva": fva_val,
         "kva": kva_val,
         "mva": mva_val,
+        "colva": colva_val,
+        "colva_funding": colva_fund_val,
+        "colva_remuneration": colva_rem_val,
         "total_xva": total,
     }
 

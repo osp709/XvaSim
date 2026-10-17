@@ -9,9 +9,9 @@ Single source of truth for `XvaSim` agentic operating rules, architecture contex
 Core capabilities:
 
 1. **Modular Stochastic Models Framework** (`xvasim.models`): pluggable stochastic models with a central dynamic registry and factory (`ModelRegistry`, `create_ir_model`, `create_credit_model`, `create_fx_model`, `create_inflation_model`).
-2. **Credit Valuation Adjustment (CVA) & Exposure Analytics** (`xvasim.cva_engine`): CIR/modular credit spread calibration (L-BFGS-B), path-wise Monte Carlo CVA aggregation, and counterparty exposure profiling (EE, EPE, Max PFE, quantile curves).
+2. **Credit Valuation Adjustment (CVA) & Exposure Analytics** (`xvasim.cva_engine`): CIR/modular credit spread calibration (L-BFGS-B), path-wise Monte Carlo CVA/DVA/FVA/KVA/MVA/COLVA aggregation (with FCA/FBA funding legs), and counterparty exposure profiling (EE, EPE, Max PFE, quantile curves).
 3. **Derivative Pricing Engine** (`xvasim.pricing_engine`): primary Monte Carlo pricers (`price_*`) that simulate paths by default and return simulated price, standard error, and analytical benchmark; dedicated closed-form benchmarks (`benchmark_price_*`).
-4. **Portfolio & Exposure Layer** (`xvasim.portfolio`): `Trade` protocol + concrete FX trades (`FXForwardTrade`, `FXEuropeanOptionTrade`), `MarketSimulation` (shared simulated market context), `Portfolio` netting sets, `compute_portfolio_exposure`/`simulate_portfolio_exposure`, and the end-to-end `compute_portfolio_xva` ledger (CVA/DVA/FVA/KVA/MVA + exposure profile).
+4. **Portfolio & Exposure Layer** (`xvasim.portfolio`): `Trade` protocol + concrete FX trades (`FXForwardTrade`, `FXEuropeanOptionTrade`), `MarketSimulation` (shared simulated market context), `CSA` collateral agreements + `compute_collateral_balance`, `Portfolio` netting sets, `compute_portfolio_exposure`/`simulate_portfolio_exposure`, and the end-to-end `compute_portfolio_xva` ledger (collateralized CVA/DVA/FVA/KVA/MVA + COLVA + exposure profile).
 5. **Quasi-Monte Carlo (QMC) & Variance Reduction** (`xvasim.qmc`): Sobol/Halton/LHS/PRNG (`RandomSequenceType`), variate generation, `compare_t0_npv_fitting` convergence diagnostics, thread-safe `QMCSequenceCache`, stateful `QMCSequenceGenerator`.
 6. **High-Performance JIT & Hardware Acceleration** (`xvasim.jit`, `xvasim.backend`): Numba `@njit(fastmath=True, nogil=True)` kernels and a unified `TensorBackend` abstraction (NumPy, PyTorch, CuPy, JAX) with `use_backend`/`set_backend`/`get_backend`.
 7. **Automatic-Differentiation Greeks** (`xvasim.greeks`): dependency-free NumPy forward-mode AD engine (`Dual`/`Dual2` with chain rules), `compute_greeks` returning analytical, pathwise MC, and closed-form benchmarks; `GreeksResult` with per-model seed availability (delta/gamma/vega/rho).
@@ -38,10 +38,10 @@ XvaSim/
 │   └── xvasim/
 │       ├── __init__.py         # Package root exports
 │       ├── backend.py          # TensorBackend hardware abstraction (NumPy, PyTorch, CuPy, JAX)
-│       ├── cva_engine.py       # CVA calculation, chunked evaluation & credit calibration
+│       ├── cva_engine.py       # CVA/DVA/FVA/KVA/MVA/COLVA calculation, chunked evaluation & credit calibration
 │       ├── greeks.py           # Forward-mode autodiff Greeks engine (Dual/Dual2, compute_greeks)
 │       ├── jit.py              # Numba JIT simulation kernels & numerical routines
-│       ├── portfolio.py        # Trades, MarketSimulation, Portfolio netting sets & portfolio XVA
+│       ├── portfolio.py        # Trades, CSA collateral, MarketSimulation, Portfolio netting sets & portfolio XVA
 │       ├── pricing_engine.py   # MC & analytical pricing for IR, FX & inflation derivatives
 │       ├── qmc.py              # QMC sequences, sequence caching & variance reduction
 │       ├── utils.py            # Date conversion (dates_to_years)
@@ -202,6 +202,8 @@ Simulation return contracts: IR `simulate_paths(times, n_paths, ...)` returns an
 
 - **CIR Hazard Rate**: default intensity $d\lambda(t)=\kappa(\theta-\lambda(t))\,dt+\sigma\sqrt{\lambda(t)}\,dW(t)$ with analytical survival curve $P_{surv}(0,t)=A(t)\exp(-B(t)\lambda_0)$.
 - **Portfolio CVA**: path-wise Monte Carlo integration $\text{CVA}=\text{LGD}\times\frac{1}{N}\sum_i\sum_j \text{Exposure}_{i,j}\times\Delta\text{PD}_{i,j}\times D_{i,j}$.
+- **CSA Collateral**: path-wise net collateral balance $C_{i,j}$ from bilateral thresholds, MTA dead-band and independent amount; residual credit exposure is $\max(\text{MTM}_{i,j}-C_{i,j},0)$.
+- **COLVA**: collateral funding adjustment $\text{COLVA}=\frac{1}{N}\sum_i\sum_j (f_{\text{fund}}-r_{\text{coll}})(-C_{i,j})D_{i,j}\Delta t_j$ (cost-positive; funding posted collateral is a cost, holding received collateral a benefit), split into `colva_funding` and `colva_remuneration` legs.
 
 ### Inflation Models
 

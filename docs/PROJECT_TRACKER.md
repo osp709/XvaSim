@@ -9,11 +9,11 @@ Living status used by human and AI contributors to keep the project's progress v
 | Branch | `main` (in sync with `origin/main`) |
 | Package version | 0.1.0 |
 | Python | 3.14 (repo requires `>=3.14`) |
-| Tests | 396 passing (pytest), dual-runner compatible (unittest) |
+| Tests | 417 passing (pytest), dual-runner compatible (unittest) |
 | Coverage | 97.2% (floor: 95.0%) |
 | Ruff lint | clean |
 | Pyrefly type check | clean (0 errors) |
-| Last audit | 2026-09-12 |
+| Last audit | 2026-10-17 |
 
 ## Status Legend
 
@@ -41,6 +41,7 @@ Living status used by human and AI contributors to keep the project's progress v
 - **YoY inflation analytical benchmark** — `benchmark_price_year_on_year_inflation_swap` with exact Black-model forward-CPI pricing and a closed-form Jarrow-Yildirim convexity adjustment (real-rate variance + real/CPI covariance profile); MC pricer now reports `analytical_benchmark_price`/`fair_swap_rate`.
 - **Vanilla rates & credit expansion** — FRA, European swaption, and single-name CDS pricers. `price_forward_rate_agreement`/`benchmark_price_forward_rate_agreement` (exact forward-rate valuation), `price_swaption`/`benchmark_price_swaption` (model-agnostic MC; exact LGM benchmark via 2D Gauss-Hermite over the bivariate-Gaussian state `(x(T_0), I)` with closed-form bonds and the `D(0,T_0)=P(0,T_0)e^{-I-\psi_2/2}` discount factor), and `price_credit_default_swap`/`benchmark_price_credit_default_swap` (survival-curve leg valuation, par-spread extraction, optional IR-model discounting).
 - **Options, rates & FX expansion** — Interest-rate cap/floor, STIR interest-rate future, and FX digital option pricers. `price_cap_floor`/`benchmark_price_cap_floor` (exact LGM caplet values by 2D Gauss-Hermite over the bivariate-Gaussian `(x(T_i), I(T_{i+1}))` pair via `_lgm_joint_moments`, deterministic known-fixing caplets, `n_paths=None` exact return), `price_stir_future`/`benchmark_price_stir_future` (exact `E[L]` by 1D Gauss-Hermite over `x(T) ~ N(0, ζ(T))` with no discounting, convexity adjustment reported), and `price_digital_option`/`benchmark_price_digital_option` (cash/asset-or-nothing Garman-Kohlhagen closed form, zero-vol intrinsic fallback, MC over any FX model).
+- **COLVA & CSA collateral** — `CSA` collateral specification (`threshold_recv`/`threshold_post`/`mta`/`independent_amount`) and `compute_collateral_balance` in `portfolio.py`; `compute_colva` (funding/remuneration legs) in `cva_engine.py`; `compute_total_xva` and `compute_portfolio_xva` extended with a collateralized exposure and COLVA; `PortfolioExposureResult` gains `collateral_balance`/`collateralized_exposure`/`collateralized_negative_exposure`.
 
 ---
 
@@ -85,6 +86,7 @@ Living status used by human and AI contributors to keep the project's progress v
 - [x] DVA, FVA, KVA, MVA adjustments (`compute_dva`, `compute_fva`, `compute_kva`, `compute_mva`).
 - [x] FVA decomposed into symmetric legs: `compute_fva` returns `{fca, fba, fva}` (funding cost on EE + funding benefit on ENE); `compute_total_xva` reports both legs.
 - [x] Single-pass full XVA aggregation (`compute_total_xva`) returning component + total values.
+- [x] COLVA collateral funding adjustment (`compute_colva`) with funding and remuneration legs, folded into `compute_total_xva`.
 
 ### Portfolio & Exposure
 - [x] `Trade` protocol (structural), `FXForwardTrade`, `FXEuropeanOptionTrade` (frozen dataclasses).
@@ -92,6 +94,7 @@ Living status used by human and AI contributors to keep the project's progress v
 - [x] `Portfolio` (netting set with dedup validation) + `compute_portfolio_exposure`.
 - [x] `PortfolioExposureResult` dataclass with per-trade MTM, net/gross exposure, negative exposure.
 - [x] End-to-end `compute_portfolio_xva`: simulate → aggregate → CIR credit calibration → full XVA ledger + exposure profile.
+- [x] `CSA` collateral specification + `compute_collateral_balance`; collateralized exposure and COLVA wired into `compute_portfolio_xva`.
 - [x] `TwoCurrencyFXModel` implements `domestic_discount_factor`/`foreign_discount_factor` abstract methods.
 
 ### Greeks & Sensitivities
@@ -103,7 +106,7 @@ Living status used by human and AI contributors to keep the project's progress v
 - [x] AD-vs-analytical Black-76 and AD-vs-finite-difference convergence benchmarks.
 
 ### Quality, Tests & Hygiene
-- [x] 396 tests across unit / integration / benchmarks; dual pytest + unittest.
+- [x] 417 tests across unit / integration / benchmarks; dual pytest + unittest.
 - [x] Analytical-vs-MC, path-convergence, and AD-vs-analytical/FD Greeks benchmarks.
 - [x] 97.2% coverage (above 95.0% floor).
 - [x] Git hygiene: `*.pyc`, `.coverage`, caches untracked and ignored.
@@ -113,7 +116,7 @@ Living status used by human and AI contributors to keep the project's progress v
 - [x] Normalized aliases across code and tests (`price_irs`, `price_fx_forward`, `benchmark_*`, `calibrate_lgm_to_swaptions`, `from_lgm_params`, etc.) — no shorthand or legacy alias remains in `src/` or `tests/`.
 
 ### Backlog / Ideas
-- [ ] Additional XVA metrics: COLVA, collateral/FVA refinements (netting & collateral CSA modelling).
+- [ ] Additional XVA metrics: collateral/FVA refinements (full CSA modelling with rehypothecation, initial-margin segregation).
 - [ ] Model: two-factor Gaussian IR / multi-currency LGM extension.
 - [ ] Bermudan exceptions & exercise-boundary pricing.
 - [ ] Greeks for additional trade types (interest-rate/CPI derivatives) and higher-order / cross-gamma seeds beyond the `spot_fx` diagonal.
@@ -122,11 +125,12 @@ Living status used by human and AI contributors to keep the project's progress v
 
 ## Current Focus (In Progress)
 
-- Options, rates & FX expansion landed: interest-rate cap/floor (`price_cap_floor`) with exact LGM 2D-GH caplet benchmark, STIR interest-rate future (`price_stir_future`) with exact 1D-GH convexity benchmark, and FX digital option (`price_digital_option`) with Garman-Kohlhagen cash/asset closed form; 396 tests, coverage 97.2%, all gates green.
+- COLVA & CSA collateral landed: `CSA` collateral specification + `compute_collateral_balance` in `portfolio.py`, `compute_colva` (funding/remuneration legs) in `cva_engine.py`, collateralized exposure and COLVA wired into `compute_total_xva`/`compute_portfolio_xva`; 417 tests, coverage 97.2%, all gates green.
+- Options, rates & FX expansion stable: interest-rate cap/floor (`price_cap_floor`), STIR interest-rate future (`price_stir_future`), FX digital option (`price_digital_option`).
 - Vanilla rates & credit expansion stable: FRA, European swaption, single-name CDS.
 - YoY inflation analytical benchmark stable (`benchmark_price_year_on_year_inflation_swap`).
 - Portfolio & Exposure layer and end-to-end XVA ledger stable.
-- Next up: backlog ideas — collateral/COLVA XVA, IR/inflation Greeks for additional trade types, two-factor Gaussian IR model.
+- Next up: backlog ideas — IR/inflation Greeks for additional trade types, two-factor Gaussian IR model, Bermudan exercise-boundary pricing.
 
 ## How to Update
 

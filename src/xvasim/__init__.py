@@ -15,6 +15,7 @@ from .backend import (
 )
 from .cva_engine import (
     CIRHazardRateParams,
+    compute_colva,
     compute_cva,
     compute_cva_chunked,
     compute_dva,
@@ -79,12 +80,14 @@ from .models import (
     list_available_models,
 )
 from .portfolio import (
+    CSA,
     FXEuropeanOptionTrade,
     FXForwardTrade,
     MarketSimulation,
     Portfolio,
     PortfolioExposureResult,
     Trade,
+    compute_collateral_balance,
     compute_portfolio_exposure,
     compute_portfolio_xva,
     simulate_market,
@@ -137,6 +140,7 @@ from .qmc import (
 from .utils import dates_to_years
 
 __all__ = [
+    "CSA",
     "BackendType",
     "BlackInflationModel",
     "BlackInflationParams",
@@ -207,6 +211,8 @@ __all__ = [
     "cir_survival_probability_kernel",
     "clear_qmc_cache",
     "compare_t0_npv_fitting",
+    "compute_collateral_balance",
+    "compute_colva",
     "compute_cva",
     "compute_cva_chunked",
     "compute_dva",

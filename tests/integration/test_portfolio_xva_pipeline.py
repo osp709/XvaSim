@@ -12,6 +12,7 @@ import pytest
 
 from tests.helpers.test_curves import get_standard_credit_curve
 from xvasim import (
+    CSA,
     FXEuropeanOptionTrade,
     FXForwardTrade,
     HullWhite1FModel,
@@ -152,6 +153,57 @@ class TestPortfolioXvaPipeline(unittest.TestCase):
         self.assertAlmostEqual(chunked["cva"], full["cva"], places=10)
         self.assertAlmostEqual(chunked["dva"], full["dva"], places=10)
         self.assertAlmostEqual(chunked["total_xva"], full["total_xva"], places=10)
+
+    def test_collateralized_xva_with_csa(self) -> None:
+        model = self._build_two_currency_model()
+        unsecured = self._build_portfolio()
+        tenors, spreads = get_standard_credit_curve()
+        secured = Portfolio(
+            portfolio_id="fx_secured",
+            trades=unsecured.trades,
+            csa=CSA(
+                threshold_recv=100_000.0,
+                threshold_post=100_000.0,
+                mta=50_000.0,
+                independent_amount=25_000.0,
+            ),
+        )
+
+        base = compute_portfolio_xva(
+            portfolio=unsecured,
+            fx_model=model,
+            maturity_yrs=5.0,
+            n_steps=10,
+            counterparty_credit_spreads_ann=spreads,
+            own_credit_spreads_ann=spreads * 0.6,
+            credit_tenors_yrs=tenors,
+            n_paths=256,
+            seed=42,
+        )
+        secured_res = compute_portfolio_xva(
+            portfolio=secured,
+            fx_model=model,
+            maturity_yrs=5.0,
+            n_steps=10,
+            counterparty_credit_spreads_ann=spreads,
+            own_credit_spreads_ann=spreads * 0.6,
+            credit_tenors_yrs=tenors,
+            n_paths=256,
+            seed=42,
+            collateral_rate_ann=0.001,
+        )
+
+        # Collateral mitigates exposure, so CVA can only decrease
+        self.assertLess(secured_res["cva"], base["cva"])
+        self.assertEqual(base["colva"], 0.0)
+        self.assertNotEqual(secured_res["colva"], 0.0)
+        self.assertAlmostEqual(
+            secured_res["colva"],
+            secured_res["colva_funding"] + secured_res["colva_remuneration"],
+            places=10,
+        )
+        self.assertGreater(np.abs(secured_res["collateral_balance"]).sum(), 0.0)
+        self.assertEqual(secured_res["collateralized_exposure"].shape, (256, 11))
 
     def test_exposure_from_pre_built_market_simulation(self) -> None:
         model = self._build_two_currency_model()

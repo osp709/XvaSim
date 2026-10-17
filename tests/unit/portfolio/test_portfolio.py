@@ -11,6 +11,7 @@ from tests.helpers.test_curves import (
     get_standard_discount_curve,
 )
 from xvasim import (
+    CSA,
     CIRHazardRateModel,
     FXEuropeanOptionTrade,
     FXForwardTrade,
@@ -24,6 +25,7 @@ from xvasim import (
     RandomSequenceType,
     TwoCurrencyFXModel,
     benchmark_price_foreign_exchange_forward,
+    compute_collateral_balance,
     compute_portfolio_exposure,
     compute_portfolio_xva,
     compute_total_xva,
@@ -285,6 +287,95 @@ class TestFXEuropeanOptionTrade(unittest.TestCase):
 
 
 @pytest.mark.unit
+class TestCSACollateral(unittest.TestCase):
+    """Tests for :class:`CSA` and :func:`compute_collateral_balance`."""
+
+    def test_csa_validation(self) -> None:
+        with self.assertRaises(ValueError):
+            CSA(threshold_recv=-1.0)
+        with self.assertRaises(ValueError):
+            CSA(mta=-0.5)
+        with self.assertRaises(ValueError):
+            CSA(independent_amount=np.inf)
+
+    def test_portfolio_rejects_non_csa(self) -> None:
+        with self.assertRaises(ValueError):
+            Portfolio(csa="not-a-csa")  # type: ignore[arg-type]
+
+    def test_collateral_balance_thresholds(self) -> None:
+        mtm = np.array([[150.0, 50.0, -50.0, -150.0]])
+        csa = CSA(threshold_recv=100.0, threshold_post=100.0)
+        balance = compute_collateral_balance(mtm, csa)
+        np.testing.assert_allclose(
+            balance, np.array([[50.0, 0.0, 0.0, -50.0]])
+        )
+
+    def test_collateral_balance_zero_threshold_is_full_collateral(self) -> None:
+        mtm = np.array([[150.0, -50.0]])
+        balance = compute_collateral_balance(mtm, CSA())
+        np.testing.assert_allclose(balance, mtm)
+
+    def test_collateral_balance_mta_deadband(self) -> None:
+        mtm = np.array([[5.0, 50.0]])
+        balance = compute_collateral_balance(mtm, CSA(mta=10.0))
+        np.testing.assert_allclose(balance, np.array([[0.0, 50.0]]))
+
+    def test_collateral_balance_independent_amount(self) -> None:
+        mtm = np.array([[-20.0]])
+        balance = compute_collateral_balance(mtm, CSA(independent_amount=100.0))
+        np.testing.assert_allclose(balance, np.array([[80.0]]))
+
+    def test_portfolio_exposure_with_full_collateral(self) -> None:
+        model = _gk_model()
+        portfolio = Portfolio(
+            trades=[FXForwardTrade("fwd", 100_000.0, 1.18, 2.0)],
+            csa=CSA(),
+        )
+        sim = simulate_market(model, 2.0, 4, 64, seed=53)
+        result = compute_portfolio_exposure(portfolio, sim)
+        self.assertEqual(result.collateral_balance.shape, (64, 5))
+        # Zero thresholds -> balance equals the net mark and residual is zero
+        np.testing.assert_allclose(result.collateral_balance, result.net_mtm)
+        np.testing.assert_allclose(
+            result.collateralized_exposure, 0.0, atol=1e-9
+        )
+        np.testing.assert_allclose(
+            result.collateralized_negative_exposure, 0.0, atol=1e-9
+        )
+
+    def test_portfolio_exposure_without_csa_has_zero_collateral(self) -> None:
+        model = _gk_model()
+        portfolio = Portfolio(trades=[FXForwardTrade("fwd", 100_000.0, 1.18, 2.0)])
+        sim = simulate_market(model, 2.0, 4, 64, seed=59)
+        result = compute_portfolio_exposure(portfolio, sim)
+        np.testing.assert_allclose(result.collateral_balance, 0.0)
+        np.testing.assert_allclose(result.collateralized_exposure, result.exposure)
+        self.assertIsNone(portfolio.csa)
+
+    def test_collateral_cannot_increase_exposure(self) -> None:
+        model = _gk_model()
+        trades = [
+            FXForwardTrade("fwd", 50_000.0, 1.18, 2.0),
+            FXForwardTrade("fwd2", -30_000.0, 1.20, 2.0),
+        ]
+        plain = Portfolio(trades=trades)
+        collateralized = Portfolio(trades=trades, csa=CSA(threshold_recv=1_000.0))
+        sim = simulate_market(model, 2.0, 4, 64, seed=61)
+        r_plain = compute_portfolio_exposure(plain, sim)
+        r_coll = compute_portfolio_exposure(collateralized, sim)
+        self.assertTrue(
+            np.all(
+                r_coll.collateralized_exposure <= r_plain.exposure + 1e-9
+            )
+        )
+        self.assertTrue(
+            np.all(
+                np.abs(r_coll.collateral_balance) <= np.abs(r_coll.net_mtm) + 1e-9
+            )
+        )
+
+
+@pytest.mark.unit
 class TestPortfolioAggregation(unittest.TestCase):
     """Tests for :class:`Portfolio` validation and exposure aggregation."""
 
@@ -460,6 +551,59 @@ class TestComputePortfolioXva(unittest.TestCase):
     def test_custom_credit_tenors_csv_style(self) -> None:
         result = self._run_xva()
         self.assertIsInstance(result["total_xva"], float)
+
+    def test_xva_with_full_collateral_zeros_credit_exposure(self) -> None:
+        model = _two_currency_model()
+        ccy_tenors, ccy_spreads = get_standard_credit_curve()
+        portfolio = Portfolio(
+            trades=[
+                FXForwardTrade("fwd", 1_000_000.0, 1.22, 3.0),
+                FXEuropeanOptionTrade("call", 500_000.0, 1.18, 2.0, "call"),
+            ],
+            csa=CSA(),
+        )
+        result = compute_portfolio_xva(
+            portfolio=portfolio,
+            fx_model=model,
+            maturity_yrs=5.0,
+            n_steps=10,
+            counterparty_credit_spreads_ann=ccy_spreads,
+            own_credit_spreads_ann=ccy_spreads * 0.6,
+            credit_tenors_yrs=ccy_tenors,
+            n_paths=512,
+            random_type=RandomSequenceType.SOBOL,
+            seed=41,
+            collateral_rate_ann=0.001,
+        )
+        # Zero thresholds -> fully collateralized: no residual credit exposure
+        np.testing.assert_allclose(
+            result["collateralized_exposure"], 0.0, atol=1e-9
+        )
+        for key in ("cva", "dva", "kva", "mva", "fca", "fba"):
+            self.assertAlmostEqual(result[key], 0.0, places=10)
+
+        # COLVA captures the collateral funding differential (cost-positive)
+        balance = result["collateral_balance"][:, 1:]
+        df = result["domestic_df_paths"][:, 1:]
+        dt = np.diff(result["times_yrs"])
+        expected_colva = float(
+            np.mean(np.sum(-balance * (0.005 - 0.001) * df * dt, axis=1))
+        )
+        self.assertAlmostEqual(result["colva"], expected_colva, places=6)
+        self.assertAlmostEqual(
+            result["colva"],
+            result["colva_funding"] + result["colva_remuneration"],
+            places=10,
+        )
+        self.assertIn("collateralized_exposure", result)
+
+    def test_xva_without_csa_has_zero_colva(self) -> None:
+        result = self._run_xva()
+        self.assertEqual(result["colva"], 0.0)
+        np.testing.assert_allclose(result["collateral_balance"], 0.0)
+        np.testing.assert_allclose(
+            result["collateralized_exposure"], result["exposure"]
+        )
 
     def test_mismatched_credit_spreads_raises(self) -> None:
         model = _two_currency_model()

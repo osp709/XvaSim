@@ -9,8 +9,9 @@ with the path-wise XVA aggregation engine in :mod:`xvasim.cva_engine` by:
    (:class:`Trade`, :class:`FXForwardTrade`, :class:`FXEuropeanOptionTrade`),
 3. aggregating trade marks into a netting set / portfolio
    (:class:`Portfolio`, :func:`compute_portfolio_exposure`), and
-4. driving the full XVA ledger (CVA / DVA / FVA / KVA / MVA) from the
-   simulated exposure (:func:`compute_portfolio_xva`).
+4. driving the full XVA ledger (CVA / DVA / FVA / KVA / MVA / COLVA) from the
+   simulated exposure (:func:`compute_portfolio_xva`), optionally net of
+   CSA collateral (:class:`CSA`).
 
 Trades are valued *conditional on the simulated state at each exposure
 date* using model-consistent analytical bond prices (Gaussian interest
@@ -29,13 +30,15 @@ Public API
 - :class:`Trade` — abstract derivative contract base.
 - :class:`FXForwardTrade` — foreign-exchange forward contract.
 - :class:`FXEuropeanOptionTrade` — vanilla European FX option.
+- :class:`CSA` — Credit Support Annex collateral specification.
 - :class:`Portfolio` — netting set aggregating a collection of trades.
 - :class:`MarketSimulation` — shared simulated market-factor context.
 - :class:`PortfolioExposureResult` — simulated exposure result object.
 - :func:`simulate_market` — simulate the market-factor paths once.
+- :func:`compute_collateral_balance` — path-wise CSA collateral balance.
 - :func:`compute_portfolio_exposure` — value trades and aggregate exposure.
 - :func:`simulate_portfolio_exposure` — simulate + value + aggregate.
-- :func:`compute_portfolio_xva` — full CVA/DVA/FVA/KVA/MVA ledger.
+- :func:`compute_portfolio_xva` — full CVA/DVA/FVA/KVA/MVA/COLVA ledger.
 
 Units & Conventions
 -------------------
@@ -61,12 +64,14 @@ from .pricing_engine import OptionType
 from .qmc import RandomSequenceType
 
 __all__ = [
+    "CSA",
     "FXEuropeanOptionTrade",
     "FXForwardTrade",
     "MarketSimulation",
     "Portfolio",
     "PortfolioExposureResult",
     "Trade",
+    "compute_collateral_balance",
     "compute_portfolio_exposure",
     "compute_portfolio_xva",
     "simulate_market",
@@ -381,6 +386,70 @@ def _fx_option_value_paths(
 
 
 # ---------------------------------------------------------------------------
+# CSA collateral
+# ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class CSA:
+    """Credit Support Annex (CSA) collateral specification.
+
+    Models the bilateral collateral agreement that reduces credit exposure
+    and generates COLVA. Collateral is valued against the **net** portfolio
+    mark (a netting-set concept). The path-wise collateral balance is::
+
+        received = independent_amount + max(net_mtm - threshold_recv, 0)
+        posted   = max(-net_mtm - threshold_post, 0)
+        balance  = received - posted
+        balance  = 0  where |balance| < mta
+
+    where ``balance > 0`` means the firm **holds** collateral received from
+    the counterparty and ``balance < 0`` means the firm has **posted** it.
+
+    Attributes:
+        threshold_recv: Threshold (in domestic currency) the counterparty's
+            exposure to the firm must exceed before it posts collateral.
+        threshold_post: Threshold the firm's exposure to the counterparty must
+            exceed before the firm posts collateral.
+        mta: Minimum transfer amount — collateral calls below this magnitude
+            are not transferred (dead-band applied to the net balance).
+        independent_amount: Upfront independent amount held by the firm.
+    """
+
+    threshold_recv: float = 0.0
+    threshold_post: float = 0.0
+    mta: float = 0.0
+    independent_amount: float = 0.0
+
+    def __post_init__(self) -> None:
+        for name in ("threshold_recv", "threshold_post", "mta", "independent_amount"):
+            value = getattr(self, name)
+            if not np.isfinite(value) or value < 0.0:
+                msg = f"{name} must be finite and non-negative, got {value}"
+                raise ValueError(msg)
+
+
+def compute_collateral_balance(net_mtm: np.ndarray, csa: CSA) -> np.ndarray:
+    """Compute the path-wise CSA collateral balance from the net portfolio mark.
+
+    Args:
+        net_mtm: Signed net portfolio mark, shape ``(n_paths, n_dates)``.
+        csa: Collateral agreement specification (:class:`CSA`).
+
+    Returns:
+        Signed collateral balance, shape ``(n_paths, n_dates)``; positive when
+        the firm holds collateral received from the counterparty.
+    """
+    mtm = np.asarray(net_mtm, dtype=np.float64)
+    received = csa.independent_amount + np.maximum(mtm - csa.threshold_recv, 0.0)
+    posted = np.maximum(-mtm - csa.threshold_post, 0.0)
+    balance = received - posted
+    if csa.mta > 0.0:
+        balance = np.where(np.abs(balance) >= csa.mta, balance, 0.0)
+    return np.asarray(balance, dtype=np.float64)
+
+
+# ---------------------------------------------------------------------------
 # Portfolio & netting set
 # ---------------------------------------------------------------------------
 
@@ -394,6 +463,9 @@ class Portfolio:
         netting: If True (default), exposure is the positive part of the
             net portfolio mark (trades offset one another). If False, each
             trade's positive exposure is summed without offsetting.
+        csa: Optional Credit Support Annex (:class:`CSA`) collateral
+            specification. When provided, exposure is net of collateral and
+            COLVA is computed in :func:`compute_portfolio_xva`.
 
     Raises:
         ValueError: If trade identifiers are duplicated.
@@ -404,6 +476,7 @@ class Portfolio:
         portfolio_id: str = "portfolio_0",
         trades: typing.Sequence[Trade] = (),
         netting: bool = True,
+        csa: CSA | None = None,
     ) -> None:
         if not portfolio_id or not isinstance(portfolio_id, str):
             msg = f"portfolio_id must be a non-empty string, got {portfolio_id!r}"
@@ -422,9 +495,13 @@ class Portfolio:
                 msg = f"duplicate trade_id in portfolio: {trade.trade_id!r}"
                 raise ValueError(msg)
             seen.add(trade.trade_id)
+        if csa is not None and not isinstance(csa, CSA):
+            msg = f"csa must be a CSA instance or None, got {type(csa).__name__}"
+            raise ValueError(msg)
         self._portfolio_id = portfolio_id
         self._trades = trade_list
         self._netting = netting
+        self._csa = csa
 
     @property
     def portfolio_id(self) -> str:
@@ -446,6 +523,11 @@ class Portfolio:
         """Whether positive and negative trade marks offset within the set."""
         return self._netting
 
+    @property
+    def csa(self) -> CSA | None:
+        """The Credit Support Annex collateral specification, if any."""
+        return self._csa
+
 
 @dataclasses.dataclass(frozen=True)
 class PortfolioExposureResult:
@@ -462,6 +544,12 @@ class PortfolioExposureResult:
             gross sum when netting is disabled), shape ``(n_paths, n_dates)``.
         negative_exposure: Negative exposure ``max(-net_mtm, 0)`` (or the
             gross negative sum when netting is disabled).
+        collateral_balance: Signed CSA collateral balance (positive = held by
+            the firm), shape ``(n_paths, n_dates)``; zeros when no CSA is set.
+        collateralized_exposure: Credit exposure net of collateral
+            ``max(net_mtm - collateral_balance, 0)``, shape ``(n_paths, n_dates)``.
+        collateralized_negative_exposure: Liability net of collateral
+            ``max(collateral_balance - net_mtm, 0)``, shape ``(n_paths, n_dates)``.
         domestic_df_paths: Domestic discount factors D_d(0, t_j),
             shape ``(n_paths, n_dates)`` — the discount used for XVA.
         foreign_df_paths: Foreign discount factors, shape ``(n_paths, n_dates)``.
@@ -474,6 +562,9 @@ class PortfolioExposureResult:
     net_mtm: np.ndarray
     exposure: np.ndarray
     negative_exposure: np.ndarray
+    collateral_balance: np.ndarray
+    collateralized_exposure: np.ndarray
+    collateralized_negative_exposure: np.ndarray
     domestic_df_paths: np.ndarray
     foreign_df_paths: np.ndarray
     fx_spot_paths: np.ndarray
@@ -590,7 +681,8 @@ def compute_portfolio_exposure(
 
     Returns:
         :class:`PortfolioExposureResult` with per-trade marks, net mark,
-        positive/negative exposure, and the discount-factor paths.
+        positive/negative exposure, the CSA collateral balance (zeros when no
+        CSA is set), the collateralized exposure, and the discount-factor paths.
     """
     _check_trade_horizon(sim, portfolio)
 
@@ -632,6 +724,19 @@ def compute_portfolio_exposure(
             exposure = np.zeros((sim.n_paths, n_dates), dtype=np.float64)
             negative_exposure = np.zeros((sim.n_paths, n_dates), dtype=np.float64)
 
+    csa = portfolio.csa
+    if csa is None:
+        collateral_balance = np.zeros((sim.n_paths, n_dates), dtype=np.float64)
+        collateralized_exposure = np.asarray(exposure, dtype=np.float64).copy()
+        collateralized_negative_exposure = np.asarray(
+            negative_exposure, dtype=np.float64
+        ).copy()
+    else:
+        collateral_balance = compute_collateral_balance(net_mtm, csa)
+        residual = net_mtm - collateral_balance
+        collateralized_exposure = np.maximum(residual, 0.0)
+        collateralized_negative_exposure = np.maximum(-residual, 0.0)
+
     return PortfolioExposureResult(
         times_yrs=sim.times_yrs,
         n_paths=sim.n_paths,
@@ -639,6 +744,13 @@ def compute_portfolio_exposure(
         net_mtm=net_mtm,
         exposure=np.asarray(exposure, dtype=np.float64),
         negative_exposure=np.asarray(negative_exposure, dtype=np.float64),
+        collateral_balance=collateral_balance,
+        collateralized_exposure=np.asarray(
+            collateralized_exposure, dtype=np.float64
+        ),
+        collateralized_negative_exposure=np.asarray(
+            collateralized_negative_exposure, dtype=np.float64
+        ),
         domestic_df_paths=sim.domestic_df_paths,
         foreign_df_paths=sim.foreign_df_paths,
         fx_spot_paths=sim.fx_spot_paths,
@@ -717,6 +829,7 @@ def compute_portfolio_xva(
     regulatory_lgd: float = 0.75,
     im_scaling: float = 1.0,
     im_percentile: float = 99.0,
+    collateral_rate_ann: float = 0.0,
     n_paths: int = 10_000,
     random_type: RandomSequenceType | str = RandomSequenceType.PSEUDO,
     seed: int | None = 42,
@@ -730,7 +843,10 @@ def compute_portfolio_xva(
     Simulates market factors, values the portfolio (netting set), computes
     counterparty/own marginal default probabilities from credit spreads over
     the CIR hazard-rate model, and aggregates CVA, DVA, FVA (FCA/FBA), KVA,
-    and MVA via :func:`xvasim.cva_engine.compute_total_xva`.
+    MVA, and — when the portfolio carries a :class:`CSA` — COLVA via
+    :func:`xvasim.cva_engine.compute_total_xva`. Credit/debit/funding/capital
+    adjustments are computed on the **collateralized** exposure
+    ``max(net_mtm − collateral, 0)``.
 
     Args:
         portfolio: Portfolio / netting set to simulate.
@@ -751,6 +867,9 @@ def compute_portfolio_xva(
         regulatory_lgd: Regulatory loss given default (decimal).
         im_scaling: Initial-margin scaling factor α (default 1.0).
         im_percentile: Percentile confidence level for PFE-based IM (default 99.0).
+        collateral_rate_ann: Annualised collateral remuneration rate over the
+            funding benchmark (decimal), used for COLVA when the portfolio
+            carries a :class:`CSA`. Default 0.0.
         n_paths: Number of Monte Carlo paths.
         random_type: Random sequence type (:class:`RandomSequenceType` or str).
         seed: Optional random seed.
@@ -761,12 +880,16 @@ def compute_portfolio_xva(
 
     Returns:
         Dictionary with the XVA ledger keys (``"cva"``, ``"dva"``,
-        ``"fca"``, ``"fba"``, ``"fva"``, ``"kva"``, ``"mva"``,
-        ``"total_xva"``) plus simulation objects:
+        ``"fca"``, ``"fba"``, ``"fva"``, ``"kva"``, ``"mva"``, ``"colva"``,
+        ``"colva_funding"``, ``"colva_remuneration"``, ``"total_xva"``) plus
+        simulation objects:
 
         - ``"times_yrs"`` — exposure date grid.
         - ``"net_mtm"`` / ``"exposure"`` / ``"negative_exposure"`` — signed
-          net mark, positive credit exposure, and negative exposure arrays.
+          net mark, positive (uncollateralized) credit exposure, and negative
+          exposure arrays.
+        - ``"collateral_balance"`` / ``"collateralized_exposure"`` — CSA
+          collateral balance and collateralized credit exposure.
         - ``"trade_mtm"`` — per-trade mark-to-market mapping.
         - ``"domestic_df_paths"`` — domestic discount-factor paths.
         - Exposure-profile keys from
@@ -796,7 +919,10 @@ def compute_portfolio_xva(
     else:
         credit_tenors = np.asarray(credit_tenors_yrs, dtype=np.float64)
 
-    exposure_steps = sim_res.exposure[:, 1:]
+    exposure_steps = sim_res.collateralized_exposure[:, 1:]
+    collateral_steps = np.asarray(
+        sim_res.collateral_balance[:, 1:], dtype=np.float64
+    )
     df_steps = np.asarray(sim_res.domestic_df_paths[:, 1:], dtype=np.float64)
     dt_steps = np.diff(times_arr)
 
@@ -823,6 +949,8 @@ def compute_portfolio_xva(
         regulatory_lgd=regulatory_lgd,
         im_scaling=im_scaling,
         im_percentile=im_percentile,
+        collateral_balance=collateral_steps,
+        collateral_rate_ann=collateral_rate_ann,
         chunk_size=chunk_size,
         use_numexpr=use_numexpr,
     )
@@ -835,6 +963,8 @@ def compute_portfolio_xva(
         "net_mtm": sim_res.net_mtm,
         "exposure": sim_res.exposure,
         "negative_exposure": sim_res.negative_exposure,
+        "collateral_balance": sim_res.collateral_balance,
+        "collateralized_exposure": sim_res.collateralized_exposure,
         "trade_mtm": sim_res.trade_mtm,
         "domestic_df_paths": sim_res.domestic_df_paths,
         "foreign_df_paths": sim_res.foreign_df_paths,

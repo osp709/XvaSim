@@ -10,6 +10,7 @@ from xvasim.cva_engine import (
     _calibrate_cir,
     _calibrate_credit_model,
     _credit_model_survival_probability,
+    compute_colva,
     compute_cva,
     compute_cva_chunked,
     compute_dva,
@@ -566,6 +567,103 @@ class TestComputeMva(unittest.TestCase):
         self.assertAlmostEqual(mva_full, mva_chunked, places=10)
 
 
+class TestComputeColva(unittest.TestCase):
+    """Unit tests for compute_colva (CSA collateral funding adjustment)."""
+
+    def _colva_expected(self, collateral, dt, df, f_fund, r_coll):
+        """Manual COLVA legs: cost-positive on the net posted collateral."""
+        net_posted = -collateral
+        fund = float(np.mean(np.sum(net_posted * f_fund * df * dt, axis=1)))
+        rem = float(np.mean(np.sum(net_posted * (-r_coll) * df * dt, axis=1)))
+        return fund, rem, fund + rem
+
+    def test_colva_basic(self) -> None:
+        """Verify COLVA formula against hand-computed expected values."""
+        collateral = np.array([[10.0, -20.0], [-15.0, 25.0]])
+        dt = np.array([0.5, 0.5])
+        df = np.array([0.99, 0.98])
+        f_fund = 0.005
+        r_coll = 0.002
+
+        result = compute_colva(collateral, dt, df, f_fund, r_coll)
+        fund, rem, colva = self._colva_expected(
+            collateral, dt, df, f_fund, r_coll
+        )
+        self.assertAlmostEqual(result["colva_funding"], fund, places=10)
+        self.assertAlmostEqual(result["colva_remuneration"], rem, places=10)
+        self.assertAlmostEqual(result["colva"], colva, places=10)
+        self.assertAlmostEqual(
+            result["colva"],
+            result["colva_funding"] + result["colva_remuneration"],
+            places=10,
+        )
+
+    def test_colva_signs(self) -> None:
+        """Posted collateral is a cost; held collateral is a funding benefit."""
+        dt = np.array([1.0])
+        df = np.array([1.0])
+        posted = compute_colva(np.array([[-100.0]]), dt, df, 0.01, 0.0)
+        held = compute_colva(np.array([[100.0]]), dt, df, 0.01, 0.0)
+        self.assertGreater(posted["colva"], 0.0)
+        self.assertLess(held["colva"], 0.0)
+        self.assertAlmostEqual(posted["colva"], -held["colva"], places=10)
+
+    def test_colva_remuneration_leg(self) -> None:
+        """Zero remuneration rate zeroes the remuneration leg."""
+        collateral = np.array([[-50.0], [25.0]])
+        result = compute_colva(
+            collateral, np.array([1.0]), np.array([0.95]), 0.01, 0.0
+        )
+        self.assertEqual(result["colva_remuneration"], 0.0)
+        expected = float(np.mean(np.sum(-collateral * 0.01 * 0.95, axis=1)))
+        self.assertAlmostEqual(result["colva"], expected, places=10)
+
+    def test_colva_zero_collateral(self) -> None:
+        """COLVA is zero when the collateral balance is zero."""
+        result = compute_colva(
+            np.zeros((5, 3)), np.ones(3), np.ones(3), 0.005, 0.002
+        )
+        self.assertEqual(result["colva"], 0.0)
+        self.assertEqual(result["colva_funding"], 0.0)
+        self.assertEqual(result["colva_remuneration"], 0.0)
+
+    def test_colva_chunking_matches(self) -> None:
+        """Chunked vs full computation produces identical results."""
+        rng = np.random.default_rng(31)
+        collateral = rng.standard_normal((1000, 8)) * 100.0
+        dt = np.full(8, 0.5)
+        df = np.exp(-0.03 * np.arange(1, 9) * 0.5)
+
+        full = compute_colva(collateral, dt, df, 0.008, 0.001, use_numexpr=False)
+        chunked = compute_colva(
+            collateral, dt, df, 0.008, 0.001, chunk_size=100, use_numexpr=False
+        )
+        self.assertAlmostEqual(full["colva_funding"], chunked["colva_funding"], places=10)
+        self.assertAlmostEqual(
+            full["colva_remuneration"], chunked["colva_remuneration"], places=10
+        )
+        self.assertAlmostEqual(full["colva"], chunked["colva"], places=10)
+
+    def test_colva_numexpr_matches(self) -> None:
+        """Numexpr-accelerated path matches the pure-NumPy path."""
+        rng = np.random.default_rng(17)
+        collateral = rng.standard_normal((500, 6)) * 50.0
+        dt = np.full(6, 0.5)
+        df = np.exp(-0.02 * np.arange(1, 7) * 0.5)
+
+        fast = compute_colva(collateral, dt, df, 0.006, 0.001, use_numexpr=True)
+        slow = compute_colva(collateral, dt, df, 0.006, 0.001, use_numexpr=False)
+        self.assertAlmostEqual(fast["colva"], slow["colva"], places=10)
+
+    def test_colva_empty_arrays(self) -> None:
+        """Empty inputs return zero-valued legs."""
+        result = compute_colva(np.zeros((0, 5)), np.ones(5), np.ones(5), 0.005)
+        self.assertEqual(
+            result,
+            {"colva": 0.0, "colva_funding": 0.0, "colva_remuneration": 0.0},
+        )
+
+
 class TestComputeTotalXva(unittest.TestCase):
     """Unit tests for compute_total_xva single-pass aggregator."""
 
@@ -632,18 +730,109 @@ class TestComputeTotalXva(unittest.TestCase):
         total = compute_total_xva(
             self.exposure, self.dt, self.df, self.cp_pd, self.own_pd
         )
-        for key in ("cva", "dva", "fca", "fba", "fva", "kva", "mva", "total_xva"):
+        for key in (
+            "cva",
+            "dva",
+            "fca",
+            "fba",
+            "fva",
+            "kva",
+            "mva",
+            "colva",
+            "colva_funding",
+            "colva_remuneration",
+            "total_xva",
+        ):
             self.assertIn(key, total)
         self.assertIsInstance(total["total_xva"], float)
         # Symmetric FVA legs must sum to the net FVA
         self.assertAlmostEqual(total["fva"], total["fca"] + total["fba"], places=10)
+        # COLVA defaults to zero when no collateral is supplied
+        self.assertEqual(total["colva"], 0.0)
+
+    def test_total_xva_with_collateral(self) -> None:
+        """COLVA is included in the total when a collateral balance is given."""
+        rng = np.random.default_rng(83)
+        collateral = rng.standard_normal((self.n_paths, self.n_dates)) * 50.0
+
+        total = compute_total_xva(
+            self.exposure,
+            self.dt,
+            self.df,
+            self.cp_pd,
+            self.own_pd,
+            collateral_balance=collateral,
+            collateral_rate_ann=0.001,
+            use_numexpr=False,
+        )
+        colva_ref = compute_colva(
+            collateral, self.dt, self.df, 0.005, 0.001, use_numexpr=False
+        )
+        self.assertAlmostEqual(total["colva"], colva_ref["colva"], places=10)
+        self.assertAlmostEqual(
+            total["colva_funding"], colva_ref["colva_funding"], places=10
+        )
+        self.assertAlmostEqual(
+            total["colva_remuneration"], colva_ref["colva_remuneration"], places=10
+        )
+        base = compute_total_xva(
+            self.exposure,
+            self.dt,
+            self.df,
+            self.cp_pd,
+            self.own_pd,
+            funding_spread_borrow_ann=0.005,
+            use_numexpr=False,
+        )
+        self.assertAlmostEqual(
+            total["total_xva"], base["total_xva"] + colva_ref["colva"], places=10
+        )
+
+    def test_total_xva_collateral_numexpr_matches(self) -> None:
+        """Numexpr path includes the same COLVA contribution as NumPy."""
+        rng = np.random.default_rng(97)
+        collateral = rng.standard_normal((self.n_paths, self.n_dates)) * 40.0
+        fast = compute_total_xva(
+            self.exposure,
+            self.dt,
+            self.df,
+            self.cp_pd,
+            self.own_pd,
+            collateral_balance=collateral,
+            collateral_rate_ann=0.002,
+            use_numexpr=True,
+        )
+        slow = compute_total_xva(
+            self.exposure,
+            self.dt,
+            self.df,
+            self.cp_pd,
+            self.own_pd,
+            collateral_balance=collateral,
+            collateral_rate_ann=0.002,
+            use_numexpr=False,
+        )
+        self.assertAlmostEqual(fast["colva"], slow["colva"], places=10)
+        self.assertAlmostEqual(fast["total_xva"], slow["total_xva"], places=10)
 
     def test_total_xva_empty_arrays(self) -> None:
         """Empty inputs return all zeros."""
         total = compute_total_xva(
             np.zeros((0, 5)), np.ones(5), np.ones(5), np.zeros(5), np.zeros(5)
         )
-        for key in ("cva", "dva", "fca", "fba", "fva", "kva", "mva", "total_xva"):
+        for key in (
+            "cva",
+            "dva",
+            "fca",
+            "fba",
+            "fva",
+            "kva",
+            "mva",
+            "colva",
+            "colva_funding",
+            "colva_remuneration",
+            "total_xva",
+        ):
             self.assertEqual(total[key], 0.0)
 
     def test_total_xva_2d_pds(self) -> None:

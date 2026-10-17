@@ -40,8 +40,8 @@ The following table summarizes all financial instruments and valuation adjustmen
 | **Year-on-Year Inflation Swap (YoY)** | Inflation | `price_year_on_year_inflation_swap` | `benchmark_price_year_on_year_inflation_swap` | Nominal IR $r_n(t)$, Real IR $r_r(t)$, CPI Index $I(t)$ | Multi-period swap exchanging annual fixed rate $K$ for annual CPI growth $\frac{I(T_i)}{I(T_{i-1})} - 1$ on each reset date. Black forecast uses the drift-less forward-CPI return $F(0,T_i)/F(0,T_{i-1})$; Jarrow-Yildirim applies a closed-form real-rate variance / real-CPI covariance convexity adjustment. |
 | **CPI Index Option (Caplet / Floorlet)** | Inflation | `price_consumer_price_index_option` | `benchmark_price_consumer_price_index_option` | Nominal IR $r_n(t)$, Real IR $r_r(t)$, CPI Index $I(t)$ | European option on inflation index: Caplet $N \times \max\left(\frac{I(T)}{I(0)} - (1+K)^T, 0\right)$ and Floorlet $N \times \max\left((1+K)^T - \frac{I(T)}{I(0)}, 0\right)$. |
 | **Portfolio Credit Valuation Adjustment (CVA)** | Credit / Multi-Asset | `compute_cva` | Marginal PD via CIR zero-curve | Credit Hazard Rate $\lambda(t)$, Underlying Portfolio Exposure | Path-wise Monte Carlo integration of counterparty default risk across simulated market exposure paths, discount factors, and marginal default probabilities. |
-| **XVA Suite (DVA/FVA/KVA/MVA)** | Credit / Multi-Asset | `compute_dva`, `compute_fva`, `compute_kva`, `compute_mva`, `compute_total_xva` | Marginal PD via CIR zero-curve | Credit Hazard Rate, Exposure, Discount Factors | Debt, funding, capital, and initial-margin valuation adjustments with a single-pass `compute_total_xva` aggregator covering both sides of the trade and the CCAR capital charge. |
-| **Portfolio (FX netting set)** | Credit / Multi-Asset | `compute_portfolio_exposure`, `simulate_portfolio_exposure`, `compute_portfolio_xva` | Marginal PD via CIR zero-curve | Spot FX $S(t)$, Domestic/foreign IR, Credit Hazard Rate | `Trade` protocol (`FXForwardTrade`, `FXEuropeanOptionTrade`), `MarketSimulation`, netting-set `Portfolio`, conditional-valuation exposure, and the end-to-end portfolio XVA ledger with EE/EPE/PFE profile. |
+| **XVA Suite (DVA/FVA/KVA/MVA/COLVA)** | Credit / Multi-Asset | `compute_dva`, `compute_fva`, `compute_kva`, `compute_mva`, `compute_colva`, `compute_total_xva` | Marginal PD via CIR zero-curve | Credit Hazard Rate, Exposure, Collateral Balance, Discount Factors | Debt, funding, capital, initial-margin, and collateral valuation adjustments with a single-pass `compute_total_xva` aggregator covering both sides of the trade, the CCAR capital charge, and CSA collateral funding. |
+| **Portfolio (FX netting set)** | Credit / Multi-Asset | `compute_portfolio_exposure`, `simulate_portfolio_exposure`, `compute_portfolio_xva` | Marginal PD via CIR zero-curve | Spot FX $S(t)$, Domestic/foreign IR, Credit Hazard Rate, CSA Collateral | `Trade` protocol (`FXForwardTrade`, `FXEuropeanOptionTrade`), `MarketSimulation`, `CSA` collateral, netting-set `Portfolio`, conditional-valuation exposure, and the end-to-end collateralized portfolio XVA ledger with EE/EPE/PFE profile. |
 | **Greeks & Sensitivities** | FX | `compute_greeks` | AD-vs-analytical Black-76 / finite-difference benchmarks | Spot FX $S(t)$, FX vol, Domestic/foreign IR | Dependency-free forward-mode automatic differentiation (`Dual`/`Dual2`) returning delta, gamma, vega, and rho_domestic/rho_foreign for FX forwards and European options via `autodiff`/`closed_form` (analytical AD) and `monte_carlo` (pathwise AD over QMC draws, with standard error). |
 
 ---
@@ -195,7 +195,7 @@ $$\gamma = \sqrt{\kappa^2 + 2\sigma^2}, \quad B(t) = \frac{2(e^{\gamma t} - 1)}{
 #### Path-Wise Credit Valuation Adjustment (CVA)
 $$\text{CVA} = \text{LGD} \times \frac{1}{N_{\text{paths}}} \sum_{i=1}^{N_{\text{paths}}} \sum_{j=1}^{N_{\text{dates}}} \text{Exposure}_{i,j} \times \Delta \text{PD}_{i,j} \times D_{i,j}$$
 
-#### Full XVA Suite (DVA / FVA / KVA / MVA)
+#### Full XVA Suite (DVA / FVA / KVA / MVA / COLVA)
 
 XvaSim's `xvasim.cva_engine` extends CVA to a complete adjustment ledger. All functions
 take simulated exposure, discount factors, and time steps directly and support the same
@@ -210,7 +210,8 @@ chunked / `numexpr` accumulation as `compute_cva`:
   deposit spread.
 - **KVA** — capital valuation adjustment: `compute_kva(exposure, time_steps_yrs, discount_factor, capital_charge_ann, regulatory_lgd)` places the regulatory capital charge on EPE.
 - **MVA** — initial-margin valuation adjustment: `compute_mva(exposure, time_steps_yrs, discount_factor, funding_spread_borrow_ann, im_scaling, im_percentile)` prices the funding of posted initial margin $\text{IM} = \alpha \times \text{PFE}(p)$.
-- **`compute_total_xva`** — single-pass aggregator returning `{"cva", "dva", "fca", "fba", "fva", "kva", "mva", "total_xva"}` with $\text{Total} = \text{CVA} - \text{DVA} + \text{FVA} + \text{KVA} + \text{MVA}$.
+- **COLVA** — collateral valuation adjustment: `compute_colva(collateral_balance, time_steps_yrs, discount_factor, funding_spread_ann, collateral_rate_ann)` prices the funding cost/benefit of the CSA collateral balance, returning `{"colva", "colva_funding", "colva_remuneration"}`.
+- **`compute_total_xva`** — single-pass aggregator returning `{"cva", "dva", "fca", "fba", "fva", "kva", "mva", "colva", "colva_funding", "colva_remuneration", "total_xva"}` with $\text{Total} = \text{CVA} - \text{DVA} + \text{FVA} + \text{KVA} + \text{MVA} + \text{COLVA}$. Supply `collateral_balance` (and optionally `collateral_rate_ann`) to include COLVA.
 
 All five computations share a common time-discretised form:
 
@@ -322,7 +323,7 @@ graph TD
     subgraph Pricing Engines ["Pricing & Valuation Engines (xvasim)"]
         MCPricers["Primary Monte Carlo Pricers <br> price_interest_rate_swap, price_forward_rate_agreement, price_swaption, price_cap_floor, price_stir_future, price_credit_default_swap <br> price_cross_currency_swap <br> price_foreign_exchange_forward, price_foreign_exchange_option, price_digital_option <br> price_zero_coupon_inflation_swap, price_year_on_year_inflation_swap, price_consumer_price_index_option"]
         Benchmarks["Analytical Benchmarks <br> benchmark_price_interest_rate_swap, benchmark_price_forward_rate_agreement, benchmark_price_swaption, benchmark_price_cap_floor, benchmark_price_stir_future, benchmark_price_credit_default_swap <br> benchmark_price_cross_currency_swap <br> benchmark_price_foreign_exchange_forward, benchmark_price_foreign_exchange_option, benchmark_price_digital_option <br> benchmark_price_zero_coupon_inflation_swap, benchmark_price_year_on_year_inflation_swap, benchmark_price_consumer_price_index_option"]
-        CVAEngine["CVA Engine (Chunked & Numexpr) <br> compute_cva, compute_cva_chunked, compute_marginal_pd <br> compute_total_xva (CVA/DVA/FVA/KVA/MVA)"]
+        CVAEngine["CVA Engine (Chunked & Numexpr) <br> compute_cva, compute_cva_chunked, compute_marginal_pd <br> compute_total_xva (CVA/DVA/FVA/KVA/MVA/COLVA)"]
     end
 
     subgraph Portfolio Layer ["Portfolio & Exposure Layer (xvasim.portfolio)"]
@@ -368,7 +369,7 @@ XvaSim/
 │       ├── cva_engine.py       # CVA calculation, chunked evaluation & credit calibration
 │       ├── greeks.py           # Forward-mode autodiff Greeks engine (Dual/Dual2, compute_greeks)
 │       ├── jit.py              # Numba JIT simulation kernels & numerical routines
-│       ├── portfolio.py        # Trades, MarketSimulation, Portfolio netting sets & portfolio XVA
+│       ├── portfolio.py        # Trades, CSA collateral, MarketSimulation, Portfolio netting sets & portfolio XVA
 │       ├── pricing_engine.py   # MC & analytical pricing for IR, FX & inflation derivatives
 │       ├── qmc.py              # QMC sequences, sequence caching & variance reduction
 │       ├── utils.py            # Date conversion (dates_to_years)
@@ -829,7 +830,7 @@ sim = simulate_market(fx_model, maturity_yrs=5.0, n_steps=10, n_paths=10_000,
 exposure_res = compute_portfolio_exposure(portfolio, sim)
 print(exposure_res.exposure.shape)      # (n_paths, n_dates)
 
-# 4. Full XVA ledger in one pass: CVA/DVA/FVA (FCA/FBA)/KVA/MVA + exposure profile
+# 4. Full XVA ledger in one pass: CVA/DVA/FVA (FCA/FBA)/KVA/MVA/COLVA + profile
 credit_tenors_yrs = np.array([0.5, 1.0, 2.0, 3.0, 5.0])
 cp_spreads = np.array([0.010, 0.012, 0.016, 0.020, 0.025])
 own_spreads = cp_spreads * 0.6
@@ -847,6 +848,33 @@ ledger = compute_portfolio_xva(
 )
 print({k: round(v, 2) for k, v in ledger.items()
        if k in ("cva", "dva", "fva", "kva", "mva", "total_xva")})
+
+# 5. Optional CSA collateral: credit exposure is reduced and COLVA is added
+from xvasim import CSA
+
+secured = Portfolio(
+    portfolio_id="fx_book_secured",
+    trades=portfolio.trades,
+    csa=CSA(threshold_recv=100_000.0, threshold_post=100_000.0,
+            mta=50_000.0, independent_amount=25_000.0),
+)
+secured_ledger = compute_portfolio_xva(
+    portfolio=secured,
+    fx_model=fx_model,
+    maturity_yrs=5.0,
+    n_steps=10,
+    counterparty_credit_spreads_ann=cp_spreads,
+    own_credit_spreads_ann=own_spreads,
+    credit_tenors_yrs=credit_tenors_yrs,
+    n_paths=10_000,
+    random_type="sobol",
+    seed=42,
+    collateral_rate_ann=0.001,          # collateral remuneration (decimal)
+)
+print({k: round(v, 2) for k, v in secured_ledger.items()
+       if k in ("cva", "colva", "colva_funding", "colva_remuneration")})
+# collateralized exposure (credit exposure net of collateral) is also returned:
+print(secured_ledger["collateralized_exposure"].shape)  # (n_paths, n_dates)
 ```
 
 ### 11. Automatic-Differentiation Greeks (`compute_greeks`)

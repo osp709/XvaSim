@@ -322,6 +322,24 @@ class FXModel(StochasticModel):
         """
         ...
 
+    @classmethod
+    def calibrate_to_rr_bf(
+        cls,
+        *args: typing.Any,
+        **kwargs: typing.Any,
+    ) -> FXModel:
+        """Calibrate model parameters to option Risk Reversal and Butterfly quotes.
+
+        Args:
+            *args: Positional arguments for calibration.
+            **kwargs: Keyword arguments for calibration.
+
+        Returns:
+            Calibrated :class:`FXModel` instance.
+        """
+        msg = f"calibrate_to_rr_bf is not implemented for {cls.__name__}"
+        raise NotImplementedError(msg)
+
     @abc.abstractmethod
     def simulate_paths(
         self,

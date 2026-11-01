@@ -10,7 +10,7 @@ Core capabilities:
 
 1. **Modular Stochastic Models Framework** (`xvasim.models`): pluggable stochastic models with a central dynamic registry and factory (`ModelRegistry`, `create_ir_model`, `create_credit_model`, `create_fx_model`, `create_inflation_model`).
 2. **Credit Valuation Adjustment (CVA) & Exposure Analytics** (`xvasim.cva_engine`): CIR/modular credit spread calibration (L-BFGS-B), path-wise Monte Carlo CVA/DVA/FVA/KVA/MVA/COLVA aggregation (with FCA/FBA funding legs), and counterparty exposure profiling (EE, EPE, Max PFE, quantile curves).
-3. **Derivative Pricing Engine** (`xvasim.pricing_engine`): primary Monte Carlo pricers (`price_*`) that simulate paths by default and return simulated price, standard error, and analytical benchmark; dedicated closed-form benchmarks (`benchmark_price_*`).
+3. **Derivative Pricing Engine** (`xvasim.pricing_engine`): primary Monte Carlo pricers (`price_*`) that simulate paths by default and return simulated price, standard error, and analytical benchmark; dedicated closed-form benchmarks (`benchmark_price_*`). Swaptions and Bermudan swaptions have exact LGM benchmarks (state-space backward induction with exercise-boundary extraction) and a model-agnostic Longstaff-Schwartz LSM pricer; `n_paths=None` returns the exact LGM value.
 4. **Portfolio & Exposure Layer** (`xvasim.portfolio`): `Trade` protocol + concrete FX trades (`FXForwardTrade`, `FXEuropeanOptionTrade`), `MarketSimulation` (shared simulated market context), `CSA` collateral agreements + `compute_collateral_balance`, `Portfolio` netting sets, `compute_portfolio_exposure`/`simulate_portfolio_exposure`, and the end-to-end `compute_portfolio_xva` ledger (collateralized CVA/DVA/FVA/KVA/MVA + COLVA + exposure profile).
 5. **Quasi-Monte Carlo (QMC) & Variance Reduction** (`xvasim.qmc`): Sobol/Halton/LHS/PRNG (`RandomSequenceType`), variate generation, `compare_t0_npv_fitting` convergence diagnostics, thread-safe `QMCSequenceCache`, stateful `QMCSequenceGenerator`.
 6. **High-Performance JIT & Hardware Acceleration** (`xvasim.jit`, `xvasim.backend`): Numba `@njit(fastmath=True, nogil=True)` kernels and a unified `TensorBackend` abstraction (NumPy, PyTorch, CuPy, JAX) with `use_backend`/`set_backend`/`get_backend`.
@@ -42,7 +42,7 @@ XvaSim/
 │       ├── greeks.py           # Forward-mode autodiff Greeks engine (Dual/Dual2, compute_greeks)
 │       ├── jit.py              # Numba JIT simulation kernels & numerical routines
 │       ├── portfolio.py        # Trades, CSA collateral, MarketSimulation, Portfolio netting sets & portfolio XVA
-│       ├── pricing_engine.py   # MC & analytical pricing for IR, FX & inflation derivatives
+│       ├── pricing_engine.py   # MC & analytical pricing for IR (incl. swaptions/Bermudan), FX & inflation derivatives
 │       ├── qmc.py              # QMC sequences, sequence caching & variance reduction
 │       ├── utils.py            # Date conversion (dates_to_years)
 │       └── models/             # Modular stochastic models framework
@@ -63,7 +63,7 @@ XvaSim/
     │   ├── greeks/             # Autodiff Greeks engine tests (AD rules, per-model dispatch, error paths)
     │   ├── models/             # Model-specific tests (IR, FX, Credit, Inflation, base, registry)
     │   ├── portfolio/          # Portfolio / netting-set exposure & XVA ledger tests
-    │   ├── pricing/            # Pricing engine tests (IRS, XCCY, FX, Inflation, internals, PricingResult)
+    │   ├── pricing/            # Pricing engine tests (IRS, XCCY, swaptions & Bermudan, FX, Inflation, internals, PricingResult)
     │   ├── qmc/                # Quasi-Monte Carlo variate & convergence tests
     │   ├── test_backend.py     # Hardware acceleration & tensor backend tests
     │   ├── test_jit.py         # Compiled numerical kernels tests
@@ -143,6 +143,8 @@ The codebase implements model-agnostic abstractions and dispatchers (do not regr
 3. **Multi-factor composition**: `TwoCurrencyFXModel.from_ir_models` and `JarrowYildirimModel.from_ir_models` build multi-currency/multi-economy models from arbitrary component models.
 4. **JIT dispatcher**: `simulate_model_paths_kernel(model_type, ...)` routes simulation stepping to the specialized kernel; generic `credit_survival_probability_kernel` / `credit_calibration_objective_kernel` for credit.
 5. **Pricing result**: `PricingResult` subclasses `dict[str, Any]` with dual dict/attribute access (`res["price"]` and `res.price`); all pricers accept `model: ... | None = None` (or `params` fallback).
+6. **Swaption benchmarks**: `benchmark_price_swaption` conditions on the Gaussian LGM state `x(T_0)` and integrates the exact conditional-discount integrand `P(0,T_0) e^{-slope·x + cond/2 - ψ₂/2}` with Gauss-Legendre split at the exercise-boundary kink; `benchmark_price_bermudan_swaption` runs exact state-space backward induction on the rolling `T`-forward state (Gaussian-smoother continuation + `exercise_boundary_state`); `price_bermudan_swaption` is the model-agnostic Longstaff-Schwartz LSM with cross-fitted out-of-sample policy valuation. A single exercise date must reproduce the European benchmark exactly.
+7. **FX Volatility Smile & Calibration**: `convert_rr_bf_to_strikes_and_vols` maps market quotes $(\sigma_{\text{ATM}}, \text{RR}_{\Delta}, \text{BF}_{\Delta})$ to strikes and vols under forward/spot delta and ATM-forward/DNS conventions; `malz_delta_smile` evaluates the Malz (1997) continuous delta smile; `HestonFXModel.calibrate_to_rr_bf` calibrates Heston parameters via Vega-weighted loss; `calibrate_fx_model_to_rr_bf` dispatches generically across Heston and Garman-Kohlhagen.
 
 ## Supported Model Inventory (Registry Keys)
 
@@ -192,6 +194,16 @@ Simulation return contracts: IR `simulate_paths(times, n_paths, ...)` returns an
 - **Vasicek**: mean-reverting Gaussian diffusion $dr(t)=\kappa(\theta-r(t))\,dt+\sigma\,dW(t)$.
 - **CIR**: mean-reverting square-root diffusion $dr(t)=\kappa(\theta-r(t))\,dt+\sigma\sqrt{r(t)}\,dW(t)$, non-negative when the Feller condition $2\kappa\theta \ge \sigma^2$ holds.
 
+### Swaption & Bermudan Pricing (LGM)
+
+All swaption benchmarks condition on the Gaussian state $x=x(T)$ using the exact bivariate-Gaussian law of $(x(T), I(T))$ with $I(T)=\int_0^T e^{-\kappa s}x(s)\,ds$ and $D(0,T)=P(0,T)\exp(-I-\psi_2/2)$:
+
+- $\operatorname{Var}[x]=\zeta(T)$, $\operatorname{Cov}[I,x]=e^{-\kappa T}\int_0^T\zeta(s)\,ds$, $\psi_2(T)=\int_0^T e^{-2\kappa s}\zeta(s)\,ds$, $\text{slope}=\operatorname{Cov}[I,x]/\operatorname{Var}[x]$, $\text{cond}=\operatorname{Var}[I]-\text{slope}^2\operatorname{Var}[x]$.
+- **Conditional discount**: $\mathbb{E}^{\mathbb{Q}}[D(0,T)\,|\,x]=P(0,T)\exp(-\text{slope}\,x+\tfrac12\text{cond}-\tfrac12\psi_2)$. Note $\mathbb{E}^{\mathbb{Q}}[D(0,T)]\neq P(0,T)$ is an intended LGM curve-reproduction artifact (documented; not a quadrature bug).
+- **European swaption**: payoff $(\pm V(T_0,x))^+$ with $V=(1-P(T_0,T_n))-K A$, $A=\sum_i\tau_i P(T_0,T_i)$; price by 1D conditioning integral split at the kink $V=0$ and 90-node Gauss-Legendre per smooth panel (never a global Gauss-Hermite rule on the kinked payoff).
+- **Bermudan benchmark**: $G_i(x)=\max(\text{exercise}_i(x),\,P(T_i,T_{i+1})(x)\,\mathbb{E}^{T_{i+1}}[G_{i+1}(x(T_{i+1}))\,|\,x])$ on a cubic-spline state grid; rolling $T_{i+1}$-forward transition $x(T_{i+1})=e^{-\kappa\Delta}x+\text{drift}(T_i,T_{i+1})+\sqrt{\zeta(T_{i+1})-e^{-2\kappa\Delta}\zeta(T_i)}\,Z$ with 80-node Gauss-Hermite continuation; `exercise_boundary_state` is the first sign change of exercise minus continuation. One exercise date reproduces the European benchmark.
+- **LSM pricer**: regression basis $[1,s,s^2,x,x^2]$ on the swap value $s$ and state $x$, target = cashflow discounted to the exercise date; policies cross-fitted on path halves for an out-of-sample lower bound. `n_paths=None` returns the exact LGM benchmark (raises `ValueError` otherwise).
+
 ### FX Models
 
 - **Garman-Kohlhagen (Black FX)**: $\frac{dS(t)}{S(t)}=(r_d-r_f)\,dt+\sigma_{fx}\,dW(t)$ with closed-form European call/put pricing using $F = S_0 P_f(0,T)/P_d(0,T)$.
@@ -203,6 +215,7 @@ Simulation return contracts: IR `simulate_paths(times, n_paths, ...)` returns an
 - **CIR Hazard Rate**: default intensity $d\lambda(t)=\kappa(\theta-\lambda(t))\,dt+\sigma\sqrt{\lambda(t)}\,dW(t)$ with analytical survival curve $P_{surv}(0,t)=A(t)\exp(-B(t)\lambda_0)$.
 - **Portfolio CVA**: path-wise Monte Carlo integration $\text{CVA}=\text{LGD}\times\frac{1}{N}\sum_i\sum_j \text{Exposure}_{i,j}\times\Delta\text{PD}_{i,j}\times D_{i,j}$.
 - **CSA Collateral**: path-wise net collateral balance $C_{i,j}$ from bilateral thresholds, MTA dead-band and independent amount; residual credit exposure is $\max(\text{MTM}_{i,j}-C_{i,j},0)$.
+- **Extended CSA Modelling**: `CSA` gains collateral reinvestment (`reinvestment_rate_ann`) and initial-margin segregation (`im_segregated`). Rehypothecation reinvests collateral balances at the annualised rate (superseding the collateral remuneration rate in the COLVA leg); segregation excludes posted IM from CSA collateral netting so the unnetted exposure is carried by the funding/IM stack (MVA).
 - **COLVA**: collateral funding adjustment $\text{COLVA}=\frac{1}{N}\sum_i\sum_j (f_{\text{fund}}-r_{\text{coll}})(-C_{i,j})D_{i,j}\Delta t_j$ (cost-positive; funding posted collateral is a cost, holding received collateral a benefit), split into `colva_funding` and `colva_remuneration` legs.
 
 ### Inflation Models

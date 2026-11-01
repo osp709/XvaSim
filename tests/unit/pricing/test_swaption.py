@@ -9,6 +9,7 @@ from xvasim.models.ir.hull_white import HullWhite1FModel
 from xvasim.models.ir.lgm import LGMModel, LGMParams
 from xvasim.pricing_engine import (
     _lgm_state_moments,
+    benchmark_price_bermudan_swaption,
     benchmark_price_swaption,
     price_swaption,
 )
@@ -82,10 +83,12 @@ class TestSwaptionPricing(unittest.TestCase):
         """Payer minus receiver benchmark prices matches the discounted swap PV.
 
         The LGM short-rate convention
-        ``r(t) = f(0,t) + e^{-kappa t}x(t) + 1/2 e^{-2 kappa t} zeta(t)`` makes
-        the bank-account discount factor a near-martingale (C-P and
-        ``annuity*(S0-K)`` agree to the model's ~1e-4 discount-kernel bias),
-        so a 2% relative tolerance applies.
+        ``r(t) = f(0,t) + e^{-kappa t}x(t) + 1/2 e^{-2 kappa t} zeta(t)``
+        leaves the bank-account discount factor a near-martingale: the model
+        reproduces ``E^Q[D(0,T)] = P(0,T)`` only to ~5e-6 at ``T=1`` (see the
+        "Known & Intended Behavior Notes" in ``docs/FIXES_AND_COVERAGE.md``),
+        so parity holds to ~1e-4 relative of notional. A 0.5 absolute
+        tolerance on notional 1000 covers that model-level bias.
         """
         expiry, swap_tenor, strike = 1.0, 5.0, 0.035
         payer = benchmark_price_swaption(
@@ -265,6 +268,122 @@ class TestSwaptionPricing(unittest.TestCase):
         """The LGM state moment helper returns zero moments at t=0."""
         moments = _lgm_state_moments(self.lgm_model, 0.0)
         self.assertEqual(moments, (0.0, 0.0, 0.0, 0.0))
+
+    def test_benchmark_matches_single_exercise_bermudan(self) -> None:
+        """A one-date Bermudan is a European swaption and must agree exactly.
+
+        This pins the kink-aware conditional-discount quadrature: the previous
+        2D Gauss-Hermite rule integrated across the exercise kink and was
+        ~1.1% high on every case below.
+        """
+        cases = [
+            (1.0, 2.0, 0.03, True),
+            (1.0, 2.0, 0.03, False),
+            (1.0, 5.0, 0.03, True),
+            (1.0, 5.0, 0.03, False),
+            (2.0, 10.0, 0.02, True),
+            (3.0, 5.0, 0.035, False),
+            (5.0, 10.0, 0.03, True),
+        ]
+        for expiry, tenor, strike, is_payer in cases:
+            with self.subTest(expiry=expiry, tenor=tenor, strike=strike):
+                european = benchmark_price_swaption(
+                    model=self.lgm_model,
+                    expiry_yrs=expiry,
+                    swap_tenor_yrs=tenor,
+                    fixed_rate_ann=strike,
+                    notional=1000.0,
+                    is_payer=is_payer,
+                )
+                bermudan = benchmark_price_bermudan_swaption(
+                    model=self.lgm_model,
+                    exercise_times_yrs=[expiry],
+                    swap_maturity_yrs=expiry + tenor,
+                    fixed_rate_ann=strike,
+                    notional=1000.0,
+                    is_payer=is_payer,
+                )
+                self.assertAlmostEqual(
+                    float(european["price"]),
+                    float(bermudan["price"]),
+                    places=7,
+                )
+
+    def test_benchmark_european_reference_values(self) -> None:
+        """Regression pins for the exact LGM European swaption benchmark."""
+        references = [
+            ((1.0, 2.0, 0.03, True), 5.864166156425161),
+            ((1.0, 5.0, 0.03, True), 13.461303427140908),
+            ((1.0, 5.0, 0.03, False), 12.324068920249951),
+            ((2.0, 10.0, 0.02, True), 88.02310097009865),
+        ]
+        for (expiry, tenor, strike, is_payer), expected in references:
+            with self.subTest(expiry=expiry, tenor=tenor, strike=strike):
+                price = benchmark_price_swaption(
+                    model=self.lgm_model,
+                    expiry_yrs=expiry,
+                    swap_tenor_yrs=tenor,
+                    fixed_rate_ann=strike,
+                    notional=1000.0,
+                    is_payer=is_payer,
+                )["price"]
+                self.assertAlmostEqual(float(price), expected, places=8)
+
+    def test_benchmark_without_interior_exercise_boundary(self) -> None:
+        """Deep in/out-of-the-money cases have no kink inside the state grid.
+
+        The swap value then keeps a constant sign over the integration domain,
+        so the kink-aware quadrature degenerates to a single smooth panel.
+        """
+        references = [
+            (-0.5, True, 2371.1760654980562),
+            (-0.5, False, 0.0),
+            (0.5, True, 0.0),
+            (0.5, False, 2100.595313730558),
+        ]
+        for strike, is_payer, expected in references:
+            with self.subTest(strike=strike, is_payer=is_payer):
+                price = benchmark_price_swaption(
+                    model=self.lgm_model,
+                    expiry_yrs=1.0,
+                    swap_tenor_yrs=5.0,
+                    fixed_rate_ann=strike,
+                    notional=1000.0,
+                    is_payer=is_payer,
+                )["price"]
+                self.assertAlmostEqual(float(price), expected, places=8)
+
+    def test_benchmark_zero_volatility_is_deterministic(self) -> None:
+        """With zero state variance the swaption collapses to its intrinsic value."""
+        zero_vol = LGMModel(
+            LGMParams(
+                kappa_ann=0.03,
+                sigma_grid_yrs=np.array([10.0]),
+                sigma_values_ann=np.array([0.0]),
+                discount_curve_yrs=self.tenors,
+                discount_factors=self.dom_dfs,
+            )
+        )
+        for strike in (0.01, 0.03, 0.05):
+            for is_payer in (True, False):
+                with self.subTest(strike=strike, is_payer=is_payer):
+                    res = benchmark_price_swaption(
+                        model=zero_vol,
+                        expiry_yrs=1.0,
+                        swap_tenor_yrs=5.0,
+                        fixed_rate_ann=strike,
+                        notional=1000.0,
+                        is_payer=is_payer,
+                    )
+                    intrinsic = float(res["annuity"]) * (
+                        float(res["forward_swap_rate"]) - strike
+                    )
+                    expected = 1000.0 * max(
+                        intrinsic if is_payer else -intrinsic, 0.0
+                    )
+                    self.assertAlmostEqual(
+                        float(res["price"]), expected, places=10
+                    )
 
     def test_validation_errors(self) -> None:
         """Invalid swaption inputs raise ValueError."""

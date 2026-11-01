@@ -297,6 +297,11 @@ class TestCSACollateral(unittest.TestCase):
             CSA(mta=-0.5)
         with self.assertRaises(ValueError):
             CSA(independent_amount=np.inf)
+        with self.assertRaises(ValueError):
+            CSA(reinvestment_rate_ann=-0.01)
+        csa = CSA(reinvestment_rate_ann=0.02, im_segregated=True)
+        self.assertEqual(csa.reinvestment_rate_ann, 0.02)
+        self.assertTrue(csa.im_segregated)
 
     def test_portfolio_rejects_non_csa(self) -> None:
         with self.assertRaises(ValueError):
@@ -596,6 +601,96 @@ class TestComputePortfolioXva(unittest.TestCase):
             places=10,
         )
         self.assertIn("collateralized_exposure", result)
+
+    def test_xva_with_im_segregated_initial_margin(self) -> None:
+        """Segregated initial margin is excluded from CSA collateral netting."""
+        model = _two_currency_model()
+        ccy_tenors, ccy_spreads = get_standard_credit_curve()
+        fully_collateralized = Portfolio(
+            trades=[
+                FXForwardTrade("fwd", 1_000_000.0, 1.22, 3.0),
+                FXEuropeanOptionTrade("call", 500_000.0, 1.18, 2.0, "call"),
+                FXEuropeanOptionTrade("put", 500_000.0, 1.24, 4.0, "put"),
+            ],
+            csa=CSA(),
+        )
+        segregated = Portfolio(
+            trades=[
+                FXForwardTrade("fwd", 1_000_000.0, 1.22, 3.0),
+                FXEuropeanOptionTrade("call", 500_000.0, 1.18, 2.0, "call"),
+                FXEuropeanOptionTrade("put", 500_000.0, 1.24, 4.0, "put"),
+            ],
+            csa=CSA(im_segregated=True),
+        )
+        base = compute_portfolio_xva(
+            portfolio=fully_collateralized,
+            fx_model=model,
+            maturity_yrs=5.0,
+            n_steps=10,
+            counterparty_credit_spreads_ann=ccy_spreads,
+            own_credit_spreads_ann=ccy_spreads * 0.6,
+            credit_tenors_yrs=ccy_tenors,
+            n_paths=512,
+            random_type=RandomSequenceType.SOBOL,
+            seed=41,
+            collateral_rate_ann=0.001,
+        )
+        seg = compute_portfolio_xva(
+            portfolio=segregated,
+            fx_model=model,
+            maturity_yrs=5.0,
+            n_steps=10,
+            counterparty_credit_spreads_ann=ccy_spreads,
+            own_credit_spreads_ann=ccy_spreads * 0.6,
+            credit_tenors_yrs=ccy_tenors,
+            n_paths=512,
+            random_type=RandomSequenceType.SOBOL,
+            seed=41,
+            collateral_rate_ann=0.001,
+        )
+        # Zero thresholds fully collateralize the exposure without segregation.
+        np.testing.assert_allclose(base["collateralized_exposure"], 0.0, atol=1e-9)
+        self.assertAlmostEqual(base["cva"], 0.0, places=10)
+        # Segregated IM is excluded from CSA netting -> credit risk remains.
+        self.assertGreater(seg["cva"], 0.0)
+        self.assertGreater(float(np.sum(seg["collateralized_exposure"])), 0.0)
+        self.assertGreater(seg["total_xva"], 0.0)
+
+    def test_xva_with_reinvestment_uses_reinvestment_rate(self) -> None:
+        """Rehypothecation reinvestment rate flows into the COLVA leg."""
+        model = _two_currency_model()
+        ccy_tenors, ccy_spreads = get_standard_credit_curve()
+        portfolio = Portfolio(
+            trades=[FXForwardTrade("fwd", 1_000_000.0, 1.22, 3.0)],
+            csa=CSA(
+                threshold_recv=10_000.0,
+                threshold_post=10_000.0,
+                reinvestment_rate_ann=0.02,
+            ),
+        )
+        result = compute_portfolio_xva(
+            portfolio=portfolio,
+            fx_model=model,
+            maturity_yrs=5.0,
+            n_steps=10,
+            counterparty_credit_spreads_ann=ccy_spreads,
+            own_credit_spreads_ann=ccy_spreads * 0.6,
+            credit_tenors_yrs=ccy_tenors,
+            n_paths=512,
+            random_type=RandomSequenceType.SOBOL,
+            seed=41,
+            collateral_rate_ann=0.001,
+        )
+        balance = result["collateral_balance"][:, 1:]
+        df = result["domestic_df_paths"][:, 1:]
+        dt = np.diff(result["times_yrs"])
+        expected_rem = float(np.mean(np.sum(balance * 0.02 * df * dt, axis=1)))
+        self.assertAlmostEqual(result["colva_remuneration"], expected_rem, places=6)
+        expected_colva = float(
+            np.mean(np.sum(-balance * 0.005 * df * dt, axis=1))
+            + np.mean(np.sum(balance * 0.02 * df * dt, axis=1))
+        )
+        self.assertAlmostEqual(result["colva"], expected_colva, places=6)
 
     def test_xva_without_csa_has_zero_colva(self) -> None:
         result = self._run_xva()

@@ -664,6 +664,7 @@ def compute_colva(
     discount_factor: np.ndarray,
     funding_spread_ann: float,
     collateral_rate_ann: float = 0.0,
+    collateral_reinvestment_rate_ann: float = 0.0,
     chunk_size: int | None = None,
     use_numexpr: bool = True,
 ) -> dict[str, float]:
@@ -695,6 +696,11 @@ def compute_colva(
 
     so that ``colva == colva_funding + colva_remuneration``.
 
+    When ``collateral_reinvestment_rate_ann`` is positive, posted collateral
+    holdings are reinvested in the firm's investment book at that rate (the
+    rehypothecation case) and the remuneration leg is evaluated at the
+    reinvestment rate instead of ``collateral_rate_ann``.
+
     Args:
         collateral_balance: 2-D array of shape ``(n_paths, n_dates)`` with the
             signed collateral balance (positive = held by the firm).
@@ -705,6 +711,9 @@ def compute_colva(
         funding_spread_ann: Annualised unsecured funding spread (decimal).
         collateral_rate_ann: Annualised collateral remuneration rate over the
             funding benchmark (decimal). Default 0.0.
+        collateral_reinvestment_rate_ann: Annualised collateral reinvestment
+            rate for holdings (rehypothecation). When positive it supersedes
+            ``collateral_rate_ann`` for the remuneration leg. Default 0.0.
         chunk_size: Optional batch size for memory-efficient chunked evaluation.
         use_numexpr: If True and Numexpr is available, accelerates evaluation.
 
@@ -721,17 +730,21 @@ def compute_colva(
     dt_arr = np.asarray(time_steps_yrs, dtype=np.float64)
     df_arr = np.asarray(discount_factor, dtype=np.float64)
     f_fund = funding_spread_ann
-    r_coll = collateral_rate_ann
+    r_rem = (
+        collateral_reinvestment_rate_ann
+        if collateral_reinvestment_rate_ann > 0.0
+        else collateral_rate_ann
+    )
 
     # net_posted = -C: positive when the firm posts collateral (a cost).
     net_posted = -coll_arr
 
     if use_numexpr and HAS_NUMEXPR and _ne is not None:
         fund_expr = _ne.evaluate("net_posted * f_fund * df_arr * dt_arr")
-        rem_expr = _ne.evaluate("net_posted * (-r_coll) * df_arr * dt_arr")
+        rem_expr = _ne.evaluate("net_posted * (-r_rem) * df_arr * dt_arr")
     else:
         fund_expr = net_posted * f_fund * df_arr * dt_arr
-        rem_expr = net_posted * (-r_coll) * df_arr * dt_arr
+        rem_expr = net_posted * (-r_rem) * df_arr * dt_arr
 
     def _leg_average(leg_expr: np.ndarray) -> float:
         if chunk_size is not None and chunk_size > 0 and chunk_size < n_paths:
@@ -772,6 +785,7 @@ def compute_total_xva(
     im_percentile: float = 99.0,
     collateral_balance: np.ndarray | None = None,
     collateral_rate_ann: float = 0.0,
+    collateral_reinvestment_rate_ann: float = 0.0,
     chunk_size: int | None = None,
     use_numexpr: bool = True,
 ) -> dict[str, float]:
@@ -807,6 +821,9 @@ def compute_total_xva(
         collateral_rate_ann: Annualised collateral remuneration rate over the
             funding benchmark (decimal), used only when *collateral_balance* is
             provided. Default 0.0.
+        collateral_reinvestment_rate_ann: Annualised collateral reinvestment
+            rate for holdings (rehypothecation). When positive it supersedes
+            ``collateral_rate_ann`` for the COLVA remuneration leg. Default 0.0.
         chunk_size: Optional batch size for memory-efficient chunked evaluation.
         use_numexpr: If True and Numexpr is available, accelerates evaluation.
 
@@ -869,6 +886,11 @@ def compute_total_xva(
     c_reg = capital_charge_ann
     lgd_reg = regulatory_lgd
     r_coll = collateral_rate_ann
+    r_eff = (
+        collateral_reinvestment_rate_ann
+        if collateral_reinvestment_rate_ann > 0.0
+        else r_coll
+    )
 
     if use_numexpr and HAS_NUMEXPR and _ne is not None:
         for start_idx in range(0, n_paths, chunk_size or n_paths):
@@ -919,7 +941,7 @@ def compute_total_xva(
                 )
                 colva_rem_sum += float(
                     _ne.evaluate(
-                        "sum(np_chunk * (-r_coll) * df_chunk * dt_arr)"
+                        "sum(np_chunk * (-r_eff) * df_chunk * dt_arr)"
                     )
                 )
 
@@ -957,7 +979,7 @@ def compute_total_xva(
                     np_chunk * f_borrow * df_chunk * dt_arr
                 ))
                 colva_rem_sum += float(np.sum(
-                    np_chunk * (-r_coll) * df_chunk * dt_arr
+                    np_chunk * (-r_eff) * df_chunk * dt_arr
                 ))
 
     inv_n = 1.0 / n_paths

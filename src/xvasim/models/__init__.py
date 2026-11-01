@@ -31,6 +31,8 @@ Public API
   - :class:`TwoCurrencyFXModel`
   - :class:`GarmanKohlhagenFXModel`, :class:`GarmanKohlhagenFXParams`
   - :class:`HestonFXModel`, :class:`HestonFXParams`
+  - :func:`convert_rr_bf_to_strikes_and_vols`
+  - :func:`malz_delta_smile`
 - Inflation models:
   - :class:`JarrowYildirimModel`, :class:`JarrowYildirimParams`
   - :class:`BlackInflationModel`, :class:`BlackInflationParams`
@@ -56,6 +58,8 @@ from .fx import (
     HestonFXParams,
     TwoCurrencyFXModel,
     TwoCurrencyFXParams,
+    convert_rr_bf_to_strikes_and_vols,
+    malz_delta_smile,
 )
 from .inflation import (
     BlackInflationModel,
@@ -112,9 +116,11 @@ __all__ = [
     "TwoCurrencyFXParams",
     "VasicekModel",
     "VasicekParams",
+    "convert_rr_bf_to_strikes_and_vols",
     "create_credit_model",
     "create_fx_model",
     "create_inflation_model",
     "create_ir_model",
     "list_available_models",
+    "malz_delta_smile",
 ]

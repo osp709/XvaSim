@@ -13,6 +13,7 @@ from xvasim.models.ir.hull_white import HullWhite1FModel
 from xvasim.models.ir.lgm import LGMModel, LGMParams
 from xvasim.pricing_engine import (
     OptionType,
+    price_bermudan_swaption,
     price_cap_floor,
     price_consumer_price_index_option,
     price_credit_default_swap,
@@ -231,6 +232,38 @@ class TestAnalyticalVsMonteCarloBenchmarks(unittest.TestCase):
             res["std_error"],
             res["analytical_benchmark_price"],
             num_std=3.5,
+        )
+
+    def test_bermudan_swaption_convergence_benchmark(self) -> None:
+        """Verify LSM Bermudan MC is a tight lower bound on the exact LGM value."""
+        tenors = np.array([0.0, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0])
+        dfs = np.exp(-0.03 * tenors)
+        lgm = LGMModel(
+            LGMParams(
+                kappa_ann=0.03,
+                sigma_grid_yrs=np.array([10.0]),
+                sigma_values_ann=np.array([0.008]),
+                discount_curve_yrs=tenors,
+                discount_factors=dfs,
+            )
+        )
+        res = price_bermudan_swaption(
+            model=lgm,
+            exercise_times_yrs=[1.0, 1.5, 2.0, 2.5],
+            swap_maturity_yrs=5.0,
+            fixed_rate_ann=0.03,
+            notional=1000.0,
+            n_paths=20000,
+            random_type=RandomSequenceType.PSEUDO,
+            seed=42,
+        )
+        self.assertIn("analytical_benchmark_price", res)
+        assert_mc_within_bounds(
+            float(res["price"]),
+            float(res["std_error"]),
+            float(res["analytical_benchmark_price"]),
+            num_std=3.5,
+            relative_tol=0.05,
         )
 
     def test_cds_convergence_benchmark(self) -> None:

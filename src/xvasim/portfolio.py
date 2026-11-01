@@ -406,6 +406,18 @@ class CSA:
     where ``balance > 0`` means the firm **holds** collateral received from
     the counterparty and ``balance < 0`` means the firm has **posted** it.
 
+    Extended collateral modelling:
+
+    - **Rehypothecation**: collateral balances held by the firm may be
+      reinvested in its investment book at ``reinvestment_rate_ann``
+      (annualised). When this rate is positive it supersedes the collateral
+      remuneration rate for the funding-remuneration (COLVA) leg; when it is
+      zero the remuneration rate applies directly.
+    - **Initial margin segregation**: when ``im_segregated`` is True, posted
+      initial margin is segregated (held by the central counterparty) and is
+      excluded from CSA collateral netting; the segregated amount is instead
+      carried by the initial-margin funding stack (MVA).
+
     Attributes:
         threshold_recv: Threshold (in domestic currency) the counterparty's
             exposure to the firm must exceed before it posts collateral.
@@ -414,15 +426,29 @@ class CSA:
         mta: Minimum transfer amount — collateral calls below this magnitude
             are not transferred (dead-band applied to the net balance).
         independent_amount: Upfront independent amount held by the firm.
+        reinvestment_rate_ann: Annualised reinvestment rate for collateral
+            balances in the firm's investment book (rehypothecation). Default
+            0.0 disables reinvestment modelling.
+        im_segregated: Whether initial margin posted against the CSA is
+            segregated (held by the central counterparty) rather than netted
+            through the collateral balance. Default False.
     """
 
     threshold_recv: float = 0.0
     threshold_post: float = 0.0
     mta: float = 0.0
     independent_amount: float = 0.0
+    reinvestment_rate_ann: float = 0.0
+    im_segregated: bool = False
 
     def __post_init__(self) -> None:
-        for name in ("threshold_recv", "threshold_post", "mta", "independent_amount"):
+        for name in (
+            "threshold_recv",
+            "threshold_post",
+            "mta",
+            "independent_amount",
+            "reinvestment_rate_ann",
+        ):
             value = getattr(self, name)
             if not np.isfinite(value) or value < 0.0:
                 msg = f"{name} must be finite and non-negative, got {value}"
@@ -830,6 +856,7 @@ def compute_portfolio_xva(
     im_scaling: float = 1.0,
     im_percentile: float = 99.0,
     collateral_rate_ann: float = 0.0,
+    collateral_reinvestment_rate_ann: float | None = None,
     n_paths: int = 10_000,
     random_type: RandomSequenceType | str = RandomSequenceType.PSEUDO,
     seed: int | None = 42,
@@ -847,6 +874,10 @@ def compute_portfolio_xva(
     :func:`xvasim.cva_engine.compute_total_xva`. Credit/debit/funding/capital
     adjustments are computed on the **collateralized** exposure
     ``max(net_mtm − collateral, 0)``.
+
+    When the portfolio :class:`CSA` carries initial-margin segregation
+    (``im_segregated``), the segregated initial margin is excluded from CSA
+    collateral netting and instead accounted for through the funding/IM stack.
 
     Args:
         portfolio: Portfolio / netting set to simulate.
@@ -870,6 +901,11 @@ def compute_portfolio_xva(
         collateral_rate_ann: Annualised collateral remuneration rate over the
             funding benchmark (decimal), used for COLVA when the portfolio
             carries a :class:`CSA`. Default 0.0.
+        collateral_reinvestment_rate_ann: Optional annualised collateral
+            reinvestment rate (rehypothecation) overriding the
+            :attr:`CSA.reinvestment_rate_ann` of the portfolio's collateral
+            agreement. ``None`` resolves to the :class:`CSA` value (or 0.0 when
+            no CSA is set). Default None.
         n_paths: Number of Monte Carlo paths.
         random_type: Random sequence type (:class:`RandomSequenceType` or str).
         seed: Optional random seed.
@@ -919,10 +955,28 @@ def compute_portfolio_xva(
     else:
         credit_tenors = np.asarray(credit_tenors_yrs, dtype=np.float64)
 
-    exposure_steps = sim_res.collateralized_exposure[:, 1:]
-    collateral_steps = np.asarray(
-        sim_res.collateral_balance[:, 1:], dtype=np.float64
+    csa = portfolio.csa
+    reinv_rate = (
+        collateral_reinvestment_rate_ann
+        if collateral_reinvestment_rate_ann is not None
+        else (csa.reinvestment_rate_ann if csa is not None else 0.0)
     )
+    im_segregated = csa.im_segregated if csa is not None else False
+
+    collateral_balance_arr = sim_res.collateral_balance
+    collateralized_exposure_arr = sim_res.collateralized_exposure
+    if im_segregated:
+        # Segregated initial margin is locked at the central counterparty and
+        # is therefore excluded from CSA collateral netting; the segregated
+        # amount is instead carried by the initial-margin funding stack.
+        pfe_curve = np.percentile(sim_res.exposure, im_percentile, axis=0)
+        segregated_im = im_scaling * pfe_curve
+        collateral_balance_arr = sim_res.collateral_balance - segregated_im
+        residual = sim_res.net_mtm - collateral_balance_arr
+        collateralized_exposure_arr = np.maximum(residual, 0.0)
+
+    exposure_steps = collateralized_exposure_arr[:, 1:]
+    collateral_steps = np.asarray(collateral_balance_arr[:, 1:], dtype=np.float64)
     df_steps = np.asarray(sim_res.domestic_df_paths[:, 1:], dtype=np.float64)
     dt_steps = np.diff(times_arr)
 
@@ -951,6 +1005,7 @@ def compute_portfolio_xva(
         im_percentile=im_percentile,
         collateral_balance=collateral_steps,
         collateral_rate_ann=collateral_rate_ann,
+        collateral_reinvestment_rate_ann=reinv_rate,
         chunk_size=chunk_size,
         use_numexpr=use_numexpr,
     )
@@ -963,8 +1018,8 @@ def compute_portfolio_xva(
         "net_mtm": sim_res.net_mtm,
         "exposure": sim_res.exposure,
         "negative_exposure": sim_res.negative_exposure,
-        "collateral_balance": sim_res.collateral_balance,
-        "collateralized_exposure": sim_res.collateralized_exposure,
+        "collateral_balance": collateral_balance_arr,
+        "collateralized_exposure": collateralized_exposure_arr,
         "trade_mtm": sim_res.trade_mtm,
         "domestic_df_paths": sim_res.domestic_df_paths,
         "foreign_df_paths": sim_res.foreign_df_paths,

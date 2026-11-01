@@ -618,6 +618,33 @@ class TestComputeColva(unittest.TestCase):
         expected = float(np.mean(np.sum(-collateral * 0.01 * 0.95, axis=1)))
         self.assertAlmostEqual(result["colva"], expected, places=10)
 
+    def test_colva_reinvestment_overrides_remuneration(self) -> None:
+        """Rehypothecation reinvestment rate supersedes the remuneration rate."""
+        collateral = np.array([[100.0]])
+        dt = np.array([1.0])
+        df = np.array([1.0])
+        with_reinvestment = compute_colva(
+            collateral,
+            dt,
+            df,
+            0.005,
+            0.001,
+            collateral_reinvestment_rate_ann=0.004,
+        )
+        without_reinvestment = compute_colva(collateral, dt, df, 0.005, 0.001)
+        self.assertAlmostEqual(
+            with_reinvestment["colva_remuneration"], 0.4, places=10
+        )
+        self.assertAlmostEqual(
+            without_reinvestment["colva_remuneration"], 0.1, places=10
+        )
+        # The funding leg is unchanged; only the remuneration rate differs.
+        self.assertAlmostEqual(
+            with_reinvestment["colva"],
+            without_reinvestment["colva"] + 0.3,
+            places=10,
+        )
+
     def test_colva_zero_collateral(self) -> None:
         """COLVA is zero when the collateral balance is zero."""
         result = compute_colva(
@@ -814,6 +841,33 @@ class TestComputeTotalXva(unittest.TestCase):
         )
         self.assertAlmostEqual(fast["colva"], slow["colva"], places=10)
         self.assertAlmostEqual(fast["total_xva"], slow["total_xva"], places=10)
+
+    def test_total_xva_reinvestment_leg_matches_component(self) -> None:
+        """Single-pass reinvestment leg equals the compute_colva component."""
+        rng = np.random.default_rng(123)
+        collateral = rng.standard_normal((self.n_paths, self.n_dates)) * 50.0
+        total = compute_total_xva(
+            self.exposure,
+            self.dt,
+            self.df,
+            self.cp_pd,
+            self.own_pd,
+            collateral_balance=collateral,
+            collateral_rate_ann=0.001,
+            collateral_reinvestment_rate_ann=0.004,
+            funding_spread_borrow_ann=0.005,
+            use_numexpr=False,
+        )
+        colva_ref = compute_colva(
+            collateral, self.dt, self.df, 0.005, 0.004, use_numexpr=False
+        )
+        self.assertAlmostEqual(total["colva"], colva_ref["colva"], places=10)
+        self.assertAlmostEqual(
+            total["colva_remuneration"], colva_ref["colva_remuneration"], places=10
+        )
+        self.assertAlmostEqual(
+            total["colva_funding"], colva_ref["colva_funding"], places=10
+        )
 
     def test_total_xva_empty_arrays(self) -> None:
         """Empty inputs return all zeros."""

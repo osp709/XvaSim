@@ -205,6 +205,56 @@ class TestPortfolioXvaPipeline(unittest.TestCase):
         self.assertGreater(np.abs(secured_res["collateral_balance"]).sum(), 0.0)
         self.assertEqual(secured_res["collateralized_exposure"].shape, (256, 11))
 
+    def test_segregated_im_keeps_collateral_exposure(self) -> None:
+        """IM segregation excludes CSA netting -> credit risk remains positive."""
+        model = self._build_two_currency_model()
+        unsecured = self._build_portfolio()
+        fully_collateralized = Portfolio(
+            portfolio_id="fx_secured",
+            trades=unsecured.trades,
+            csa=CSA(),
+        )
+        segregated = Portfolio(
+            portfolio_id="fx_secured_im",
+            trades=unsecured.trades,
+            csa=CSA(im_segregated=True),
+        )
+        tenors, spreads = get_standard_credit_curve()
+
+        base = compute_portfolio_xva(
+            portfolio=fully_collateralized,
+            fx_model=model,
+            maturity_yrs=5.0,
+            n_steps=10,
+            counterparty_credit_spreads_ann=spreads,
+            own_credit_spreads_ann=spreads * 0.6,
+            credit_tenors_yrs=tenors,
+            n_paths=256,
+            random_type=RandomSequenceType.SOBOL,
+            seed=42,
+        )
+        seg = compute_portfolio_xva(
+            portfolio=segregated,
+            fx_model=model,
+            maturity_yrs=5.0,
+            n_steps=10,
+            counterparty_credit_spreads_ann=spreads,
+            own_credit_spreads_ann=spreads * 0.6,
+            credit_tenors_yrs=tenors,
+            n_paths=256,
+            random_type=RandomSequenceType.SOBOL,
+            seed=42,
+            collateral_rate_ann=0.001,
+        )
+
+        # Zero thresholds fully collateralize the exposure without segregation.
+        self.assertEqual(base["cva"], 0.0)
+        self.assertEqual(float(np.sum(base["collateralized_exposure"])), 0.0)
+        # Segregated IM is excluded from CSA netting -> credit risk remains.
+        self.assertGreater(seg["cva"], 0.0)
+        self.assertGreater(float(np.sum(seg["collateralized_exposure"])), 0.0)
+        self.assertGreater(seg["total_xva"], 0.0)
+
     def test_exposure_from_pre_built_market_simulation(self) -> None:
         model = self._build_two_currency_model()
         portfolio = self._build_portfolio()

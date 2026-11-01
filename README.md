@@ -4,11 +4,37 @@
 
 # XvaSim: Valuation Adjustment (XVA) Simulation & Calculation Engine
 
+[![Python](https://img.shields.io/badge/Python-3.14%2B-blue.svg)](pyproject.toml)
+[![Build Backend](https://img.shields.io/badge/Build-Hatchling-orange.svg)](pyproject.toml)
+[![Package Manager](https://img.shields.io/badge/Package-uv-green.svg)](https://github.com/astral-sh/uv)
+[![Tests](https://img.shields.io/badge/Tests-469%20Passed-brightgreen.svg)](tests/)
+[![Coverage](https://img.shields.io/badge/Coverage-97.3%25-brightgreen.svg)](docs/FIXES_AND_COVERAGE.md)
+[![Lint](https://img.shields.io/badge/Ruff-Clean-blueviolet.svg)](pyproject.toml)
+[![Typing](https://img.shields.io/badge/Pyrefly-0%20Errors-success.svg)](pyproject.toml)
+
 `XvaSim` is a high-performance Python library designed for simulating and calculating credit and valuation adjustments (XVAs) and pricing multi-asset derivatives across Interest Rates, Foreign Exchange (FX), Credit, and Inflation risk factors.
 
 ---
 
+## 📌 Project Status Snapshot
+
+| Dimension | Current Specification | Verification / Source |
+| :--- | :--- | :--- |
+| **Package Version** | `0.1.0` | [`pyproject.toml`](pyproject.toml#L3) |
+| **Python Target** | `>= 3.14` | [`pyproject.toml`](pyproject.toml#L13) |
+| **Test Suite** | **469 passed** (Pytest & Unittest dual-runner compatible) | [`tests/`](tests/) |
+| **Test Coverage** | **97.3%** (strict quality gate floor: `>= 95.0%`) | [`docs/FIXES_AND_COVERAGE.md`](docs/FIXES_AND_COVERAGE.md) |
+| **Static Typing** | Clean (**0 errors**, Python 3.14 strict mode) | [`uv run pyrefly check`](pyproject.toml#L111) |
+| **Code Style & Linting** | Clean (Ruff rules `E`, `W`, `F`, `I`, `N`, `UP`, `B`, `C4`, `RUF`) | [`uv run ruff check .`](pyproject.toml#L88) |
+| **Core Dependencies** | `numpy`, `scipy`, `numexpr`, `numba`, `hatchling` | [`pyproject.toml`](pyproject.toml#L15-L21) |
+| **Hardware Backends** | NumPy (CPU default), PyTorch (CPU/CUDA/MPS), CuPy (CUDA GPU), JAX (CPU/GPU/TPU) | [`src/xvasim/backend.py`](src/xvasim/backend.py#L52) |
+| **Project Tracking** | Active status & milestone ledger | [`docs/PROJECT_TRACKER.md`](docs/PROJECT_TRACKER.md) |
+
+---
+
 ## 🎯 Core Pricing Philosophy: Monte Carlo as Primary Pricer
+
+> **Source:** [`src/xvasim/pricing_engine.py`](src/xvasim/pricing_engine.py) — [`PricingResult`](src/xvasim/pricing_engine.py#L169), [`price_interest_rate_swap`](src/xvasim/pricing_engine.py#L2050) (representative `price_*`), [`benchmark_price_interest_rate_swap`](src/xvasim/pricing_engine.py#L2009) (representative `benchmark_price_*`), and the LGM quadrature internals in [`_lgm_swaption_benchmark`](src/xvasim/pricing_engine.py#L2636).
 
 > [!IMPORTANT]
 > **Monte Carlo Simulation is the primary pricing engine across `XvaSim`.**
@@ -16,95 +42,283 @@
 > 
 > **Analytical closed-form solutions (`benchmark_price_*`) are provided strictly as mathematical benchmarks** to validate, test, and verify the accuracy and convergence of the Monte Carlo simulation engine.
 
-Every primary pricer returns both the simulated Monte Carlo price (`"price"` and `"std_error"`) and the exact analytical benchmark (`"analytical_benchmark_price"`).
+Every primary pricer returns both the simulated Monte Carlo price (`"price"` and `"std_error"`) and the exact analytical benchmark (`"analytical_benchmark_price"`). For LGM-priced instruments (swaptions, Bermudan swaptions, caps/floors, STIR futures) passing `n_paths=None` short-circuits the simulation and returns the exact benchmark directly.
+
+All pricers return a [`PricingResult`](src/xvasim/pricing_engine.py#L169) — a `dict[str, Any]` subclass with dual dict/attribute access (`res["price"]` and `res.price`), plus the `price`, `std_error` and `analytical_benchmark_price` convenience properties. Exchange-traded direction and payoff selectors are the [`OptionType`](src/xvasim/pricing_engine.py#L140) and [`SwapLegType`](src/xvasim/pricing_engine.py#L152) enums.
 
 ---
 
 ## 📊 Supported Securities & Simulated Risk Factors
 
+> **Source:** [`src/xvasim/pricing_engine.py`](src/xvasim/pricing_engine.py) (all `price_*` / `benchmark_price_*` pricers), [`src/xvasim/cva_engine.py`](src/xvasim/cva_engine.py) (`compute_cva` and the XVA suite), [`src/xvasim/portfolio.py`](src/xvasim/portfolio.py) (netting-set layer), and [`src/xvasim/greeks.py`](src/xvasim/greeks.py) (`compute_greeks`).
+
 The following table summarizes all financial instruments and valuation adjustments supported by `XvaSim`, including the primary Monte Carlo pricer, dedicated analytical benchmark function, and the underlying simulated risk factors:
 
 | Security / Instrument | Asset Class / Category | Primary MC Pricer (`price_*`) | Analytical Benchmark (`benchmark_price_*`) | Simulated Risk Factors | Description & Payoff Structure |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Vanilla Interest Rate Swap (IRS)** | Rates | `price_interest_rate_swap` | `benchmark_price_interest_rate_swap` | Domestic Interest Rate $r_d(t)$ | Single-currency fixed-for-floating interest rate swap. Pays fixed/floating coupons on preset schedule. Computes par swap rate & forward annuity (PV01). |
-| **Forward Rate Agreement (FRA)** | Rates | `price_forward_rate_agreement` | `benchmark_price_forward_rate_agreement` | Domestic Interest Rate $r_d(t)$ | Single-period contract on $[T_1,T_2]$ exchanging fixed rate $K$ vs realised floating rate; analytical value $N\tau P(0,T_2)(F(0;T_1,T_2)-K)$. |
-| **European Swaption** | Rates | `price_swaption` | `benchmark_price_swaption` (LGM, exact) | Domestic Interest Rate $r_d(t)$ | European cash-settled payer/receiver swaption on a vanilla swap; LGM benchmark integrates the payoff over the exact bivariate-Gaussian state $(x(T_0),I)$ via 2D Gauss-Hermite, reporting forward swap rate, annuity and normal vol. |
-| **Interest Rate Cap / Floor** | Rates | `price_cap_floor` | `benchmark_price_cap_floor` (LGM, exact) | Domestic Interest Rate $r_d(t)$ | Portfolio of caplets/floorlets on the simple forward index $L(T_i)=(1/P(T_i,T_{i+1})-1)/\tau$, paying $N\tau(\omega(L-K))^{+}$ at $T_{i+1}$; LGM benchmark prices each caplet exactly by 2D Gauss-Hermite over $(x(T_i),I(T_{i+1}))$, $n\_paths=None$ returns the exact value. |
-| **STIR Interest Rate Future** | Rates | `price_stir_future` | `benchmark_price_stir_future` (LGM, exact) | Domestic Interest Rate $r_d(t)$ | Short-term interest rate future quoting $100(1-E[L])$ on the $\tau$-year index $L=(1/P(T,T+\tau)-1)/\tau$ with no discounting (daily MTM); LGM benchmark evaluates $E[L]$ exactly by 1D Gauss-Hermite over $x(T)\sim\mathcal{N}(0,\zeta(T))$ and reports the convexity adjustment. |
-| **Single-Name Credit Default Swap (CDS)** | Credit | `price_credit_default_swap` | `benchmark_price_credit_default_swap` | Credit Hazard Rate $\lambda(t)$ | Protection buyer receives LGD on default, monitored on the premium grid, in exchange for a running premium; supports par-spread extraction and discounting via an optional IR model. |
-| **Cross-Currency Swap (XCCY)** | Rates / FX | `price_cross_currency_swap` | `benchmark_price_cross_currency_swap` | Domestic IR $r_d(t)$, Foreign IR $r_f(t)$, Spot FX $S(t)$ | Multi-currency swap supporting fixed-for-floating, fixed-for-fixed, and floating-for-floating basis swaps with optional principal notional exchanges. |
-| **FX Forward** | FX | `price_foreign_exchange_forward` | `benchmark_price_foreign_exchange_forward` | Domestic IR $r_d(t)$, Foreign IR $r_f(t)$, Spot FX $S(t)$ | Forward exchange contract: $N \times (S(T) - K)$ priced under domestic risk-neutral measure with Covered Interest Parity (CIP) benchmark. |
-| **European FX Option (Call / Put)** | FX | `price_foreign_exchange_option` | `benchmark_price_foreign_exchange_option` | Spot FX $S(t)$, Domestic IR $r_d(t)$, Foreign IR $r_f(t)$, FX Variance $v(t)$ (Heston) | Vanilla European option on FX spot: $N \times \max(\omega(S(T) - K), 0)$ benchmarked against Garman-Kohlhagen / Black-76 / Heston semi-analytical formulas. |
-| **FX Digital Option (Cash / Asset)** | FX | `price_digital_option` | `benchmark_price_digital_option` | Spot FX $S(t)$, Domestic IR $r_d(t)$, Foreign IR $r_f(t)$ | Cash-or-nothing (pays fixed cash) and asset-or-nothing (pays $S(T)$) European FX digitals; Garman-Kohlhagen closed form using $\Phi(\omega d_2)$ / $\Phi(\omega d_1)$ with zero-vol intrinsic fallbacks (Heston benchmark unsupported). |
-| **Zero-Coupon Inflation Swap (ZCIS)** | Inflation | `price_zero_coupon_inflation_swap` | `benchmark_price_zero_coupon_inflation_swap` | Nominal IR $r_n(t)$, Real IR $r_r(t)$, CPI Index $I(t)$ | Single-exchange swap at maturity: pays fixed compounded rate $(1+K)^T - 1$ vs floating realized inflation index return $I(T)/I(0) - 1$. |
-| **Year-on-Year Inflation Swap (YoY)** | Inflation | `price_year_on_year_inflation_swap` | `benchmark_price_year_on_year_inflation_swap` | Nominal IR $r_n(t)$, Real IR $r_r(t)$, CPI Index $I(t)$ | Multi-period swap exchanging annual fixed rate $K$ for annual CPI growth $\frac{I(T_i)}{I(T_{i-1})} - 1$ on each reset date. Black forecast uses the drift-less forward-CPI return $F(0,T_i)/F(0,T_{i-1})$; Jarrow-Yildirim applies a closed-form real-rate variance / real-CPI covariance convexity adjustment. |
-| **CPI Index Option (Caplet / Floorlet)** | Inflation | `price_consumer_price_index_option` | `benchmark_price_consumer_price_index_option` | Nominal IR $r_n(t)$, Real IR $r_r(t)$, CPI Index $I(t)$ | European option on inflation index: Caplet $N \times \max\left(\frac{I(T)}{I(0)} - (1+K)^T, 0\right)$ and Floorlet $N \times \max\left((1+K)^T - \frac{I(T)}{I(0)}, 0\right)$. |
-| **Portfolio Credit Valuation Adjustment (CVA)** | Credit / Multi-Asset | `compute_cva` | Marginal PD via CIR zero-curve | Credit Hazard Rate $\lambda(t)$, Underlying Portfolio Exposure | Path-wise Monte Carlo integration of counterparty default risk across simulated market exposure paths, discount factors, and marginal default probabilities. |
-| **XVA Suite (DVA/FVA/KVA/MVA/COLVA)** | Credit / Multi-Asset | `compute_dva`, `compute_fva`, `compute_kva`, `compute_mva`, `compute_colva`, `compute_total_xva` | Marginal PD via CIR zero-curve | Credit Hazard Rate, Exposure, Collateral Balance, Discount Factors | Debt, funding, capital, initial-margin, and collateral valuation adjustments with a single-pass `compute_total_xva` aggregator covering both sides of the trade, the CCAR capital charge, and CSA collateral funding. |
-| **Portfolio (FX netting set)** | Credit / Multi-Asset | `compute_portfolio_exposure`, `simulate_portfolio_exposure`, `compute_portfolio_xva` | Marginal PD via CIR zero-curve | Spot FX $S(t)$, Domestic/foreign IR, Credit Hazard Rate, CSA Collateral | `Trade` protocol (`FXForwardTrade`, `FXEuropeanOptionTrade`), `MarketSimulation`, `CSA` collateral, netting-set `Portfolio`, conditional-valuation exposure, and the end-to-end collateralized portfolio XVA ledger with EE/EPE/PFE profile. |
-| **Greeks & Sensitivities** | FX | `compute_greeks` | AD-vs-analytical Black-76 / finite-difference benchmarks | Spot FX $S(t)$, FX vol, Domestic/foreign IR | Dependency-free forward-mode automatic differentiation (`Dual`/`Dual2`) returning delta, gamma, vega, and rho_domestic/rho_foreign for FX forwards and European options via `autodiff`/`closed_form` (analytical AD) and `monte_carlo` (pathwise AD over QMC draws, with standard error). |
+| **Vanilla Interest Rate Swap (IRS)** | Rates | [`price_interest_rate_swap`](src/xvasim/pricing_engine.py#L2050) | [`benchmark_price_interest_rate_swap`](src/xvasim/pricing_engine.py#L2009) | Domestic Interest Rate $r_d(t)$ | Single-currency fixed-for-floating interest rate swap. Pays fixed/floating coupons on preset schedule. Computes par swap rate & forward annuity (PV01). |
+| **Forward Rate Agreement (FRA)** | Rates | [`price_forward_rate_agreement`](src/xvasim/pricing_engine.py#L2288) | [`benchmark_price_forward_rate_agreement`](src/xvasim/pricing_engine.py#L2247) | Domestic Interest Rate $r_d(t)$ | Single-period contract on $[T_1,T_2]$ exchanging fixed rate $K$ vs realised floating rate; analytical value $N\tau P(0,T_2)(F(0;T_1,T_2)-K)$. |
+| **European Swaption** | Rates | [`price_swaption`](src/xvasim/pricing_engine.py#L2447) | [`benchmark_price_swaption`](src/xvasim/pricing_engine.py#L2398) (LGM, exact) | Domestic Interest Rate $r_d(t)$ | European cash-settled payer/receiver swaption on a vanilla swap; LGM benchmark conditions on the Gaussian state $x(T_0)$ and integrates the exact discount integrand $P(0,T_0)e^{-\text{slope}\,x+\text{cond}/2-\psi_2/2}\,(\pm V(T_0,x))^{+}$ with a kink-aware Gauss-Legendre split at the exercise boundary (reproduces the single-exercise Bermudan to ~1e-10), reporting forward swap rate, annuity and normal vol. |
+| **Bermudan Swaption** | Rates | [`price_bermudan_swaption`](src/xvasim/pricing_engine.py#L3847) | [`benchmark_price_bermudan_swaption`](src/xvasim/pricing_engine.py#L3783) (LGM, exact) | Domestic Interest Rate $r_d(t)$ | Co-terminal payer/receiver swaption exercisable on a schedule of dates; exact LGM benchmark by local rolling $T$-forward-measure backward induction (Gaussian-smoother continuation + closed-form bonds) returning the optimal `exercise_boundary_state` per date; model-agnostic Longstaff-Schwartz LSM with cross-fitted out-of-sample valuation; `n_paths=None` returns the exact value. |
+| **Interest Rate Cap / Floor** | Rates | [`price_cap_floor`](src/xvasim/pricing_engine.py#L2942) | [`benchmark_price_cap_floor`](src/xvasim/pricing_engine.py#L2857) (LGM, exact) | Domestic Interest Rate $r_d(t)$ | Portfolio of caplets/floorlets on the simple forward index $L(T_i)=(1/P(T_i,T_{i+1})-1)/\tau$, paying $N\tau(\omega(L-K))^{+}$ at $T_{i+1}$; LGM benchmark prices each caplet exactly by 2D Gauss-Hermite over $(x(T_i),I(T_{i+1}))$, `n_paths=None` returns the exact value. |
+| **STIR Interest Rate Future** | Rates | [`price_stir_future`](src/xvasim/pricing_engine.py#L3222) | [`benchmark_price_stir_future`](src/xvasim/pricing_engine.py#L3149) (LGM, exact) | Domestic Interest Rate $r_d(t)$ | Short-term interest rate future quoting $100(1-E[L])$ on the $\tau$-year index $L=(1/P(T,T+\tau)-1)/\tau$ with no discounting (daily MTM); LGM benchmark evaluates $E[L]$ exactly by 1D Gauss-Hermite over $x(T)\sim\mathcal{N}(0,\zeta(T))$ and reports the convexity adjustment. |
+| **Single-Name Credit Default Swap (CDS)** | Credit | [`price_credit_default_swap`](src/xvasim/pricing_engine.py#L4033) | [`benchmark_price_credit_default_swap`](src/xvasim/pricing_engine.py#L3973) | Credit Hazard Rate $\lambda(t)$ | Protection buyer receives LGD on default, monitored on the premium grid, in exchange for a running premium; supports par-spread extraction and discounting via an optional IR model. |
+| **Cross-Currency Swap (XCCY)** | Rates / FX | [`price_cross_currency_swap`](src/xvasim/pricing_engine.py#L4236) | [`benchmark_price_cross_currency_swap`](src/xvasim/pricing_engine.py#L4170) | Domestic IR $r_d(t)$, Foreign IR $r_f(t)$, Spot FX $S(t)$ | Multi-currency swap supporting fixed-for-floating, fixed-for-fixed, and floating-for-floating basis swaps with optional principal notional exchanges. |
+| **FX Forward** | FX | [`price_foreign_exchange_forward`](src/xvasim/pricing_engine.py#L651) | [`benchmark_price_foreign_exchange_forward`](src/xvasim/pricing_engine.py#L589) | Domestic IR $r_d(t)$, Foreign IR $r_f(t)$, Spot FX $S(t)$ | Forward exchange contract: $N \times (S(T) - K)$ priced under domestic risk-neutral measure with Covered Interest Parity (CIP) benchmark. |
+| **European FX Option (Call / Put)** | FX | [`price_foreign_exchange_option`](src/xvasim/pricing_engine.py#L862) | [`benchmark_price_foreign_exchange_option`](src/xvasim/pricing_engine.py#L749) | Spot FX $S(t)$, Domestic IR $r_d(t)$, Foreign IR $r_f(t)$, FX Variance $v(t)$ (Heston) | Vanilla European option on FX spot: $N \times \max(\omega(S(T) - K), 0)$ benchmarked against Garman-Kohlhagen / Black-76 / Heston semi-analytical formulas. |
+| **FX Digital Option (Cash / Asset)** | FX | [`price_digital_option`](src/xvasim/pricing_engine.py#L1130) | [`benchmark_price_digital_option`](src/xvasim/pricing_engine.py#L1002) | Spot FX $S(t)$, Domestic IR $r_d(t)$, Foreign IR $r_f(t)$ | Cash-or-nothing (pays fixed cash) and asset-or-nothing (pays $S(T)$) European FX digitals; Garman-Kohlhagen closed form using $\Phi(\omega d_2)$ / $\Phi(\omega d_1)$ with zero-vol intrinsic fallbacks (Heston benchmark unsupported). |
+| **Zero-Coupon Inflation Swap (ZCIS)** | Inflation | [`price_zero_coupon_inflation_swap`](src/xvasim/pricing_engine.py#L1585) | [`benchmark_price_zero_coupon_inflation_swap`](src/xvasim/pricing_engine.py#L1311) | Nominal IR $r_n(t)$, Real IR $r_r(t)$, CPI Index $I(t)$ | Single-exchange swap at maturity: pays fixed compounded rate $(1+K)^T - 1$ vs floating realized inflation index return $I(T)/I(0) - 1$. |
+| **Year-on-Year Inflation Swap (YoY)** | Inflation | [`price_year_on_year_inflation_swap`](src/xvasim/pricing_engine.py#L1667) | [`benchmark_price_year_on_year_inflation_swap`](src/xvasim/pricing_engine.py#L1471) | Nominal IR $r_n(t)$, Real IR $r_r(t)$, CPI Index $I(t)$ | Multi-period swap exchanging annual fixed rate $K$ for annual CPI growth $\frac{I(T_i)}{I(T_{i-1})} - 1$ on each reset date. Black forecast uses the drift-less forward-CPI return $F(0,T_i)/F(0,T_{i-1})$; Jarrow-Yildirim applies a closed-form real-rate variance / real-CPI covariance convexity adjustment. |
+| **CPI Index Option (Caplet / Floorlet)** | Inflation | [`price_consumer_price_index_option`](src/xvasim/pricing_engine.py#L1871) | [`benchmark_price_consumer_price_index_option`](src/xvasim/pricing_engine.py#L1771) | Nominal IR $r_n(t)$, Real IR $r_r(t)$, CPI Index $I(t)$ | European option on inflation index: Caplet $N \times \max\left(\frac{I(T)}{I(0)} - (1+K)^T, 0\right)$ and Floorlet $N \times \max\left((1+K)^T - \frac{I(T)}{I(0)}, 0\right)$. |
+| **Portfolio Credit Valuation Adjustment (CVA)** | Credit / Multi-Asset | [`compute_cva`](src/xvasim/cva_engine.py#L186) | Marginal PD via CIR zero-curve | Credit Hazard Rate $\lambda(t)$, Underlying Portfolio Exposure | Path-wise Monte Carlo integration of counterparty default risk across simulated market exposure paths, discount factors, and marginal default probabilities. |
+| **XVA Suite (DVA/FVA/KVA/MVA/COLVA)** | Credit / Multi-Asset | [`compute_dva`](src/xvasim/cva_engine.py#L328), [`compute_fva`](src/xvasim/cva_engine.py#L409), [`compute_kva`](src/xvasim/cva_engine.py#L504), [`compute_mva`](src/xvasim/cva_engine.py#L578), [`compute_colva`](src/xvasim/cva_engine.py#L661), [`compute_total_xva`](src/xvasim/cva_engine.py#L759) | Marginal PD via CIR zero-curve | Credit Hazard Rate, Exposure, Collateral Balance, Discount Factors | Debt, funding, capital, initial-margin, and collateral valuation adjustments with a single-pass `compute_total_xva` aggregator covering both sides of the trade, the CCAR capital charge, and CSA collateral funding. |
+| **Portfolio (FX netting set)** | Credit / Multi-Asset | [`compute_portfolio_exposure`](src/xvasim/portfolio.py#L673), [`simulate_portfolio_exposure`](src/xvasim/portfolio.py#L760), [`compute_portfolio_xva`](src/xvasim/portfolio.py#L816) | Marginal PD via CIR zero-curve | Spot FX $S(t)$, Domestic/foreign IR, Credit Hazard Rate, CSA Collateral | `Trade` protocol ([`FXForwardTrade`](src/xvasim/portfolio.py#L148), [`FXEuropeanOptionTrade`](src/xvasim/portfolio.py#L177)), [`MarketSimulation`](src/xvasim/portfolio.py#L223), [`CSA`](src/xvasim/portfolio.py#L394) collateral, netting-set [`Portfolio`](src/xvasim/portfolio.py#L457), conditional-valuation exposure, and the end-to-end collateralized portfolio XVA ledger with EE/EPE/PFE profile. |
+| **Greeks & Sensitivities** | FX | [`compute_greeks`](src/xvasim/greeks.py#L621) | AD-vs-analytical Black-76 / finite-difference benchmarks | Spot FX $S(t)$, FX vol, Domestic/foreign IR | Dependency-free forward-mode automatic differentiation ([`Dual`](src/xvasim/greeks.py#L53)/[`Dual2`](src/xvasim/greeks.py#L99)) returning delta, gamma, vega, and rho_domestic/rho_foreign for FX forwards and European options via `autodiff`/`closed_form` (analytical AD) and `monte_carlo` (pathwise AD over QMC draws, with standard error). |
 
 ---
 
 ## 🎲 Supported Risk Factors & Stochastic Models
 
-`XvaSim` features a modular dynamic registry (`ModelRegistry`) and factories (`create_ir_model`, `create_credit_model`, `create_fx_model`, `create_inflation_model`) allowing plug-and-play selection of stochastic models for each simulated risk factor. Query the live registry at runtime with `list_available_models(...)`.
+> **Source:** [`src/xvasim/models/registry.py`](src/xvasim/models/registry.py) — [`ModelRegistry`](src/xvasim/models/registry.py#L33), [`create_ir_model`](src/xvasim/models/registry.py#L175), [`create_credit_model`](src/xvasim/models/registry.py#L195), [`create_fx_model`](src/xvasim/models/registry.py#L215), [`create_inflation_model`](src/xvasim/models/registry.py#L235), [`list_available_models`](src/xvasim/models/registry.py#L255); abstract contracts in [`src/xvasim/models/base.py`](src/xvasim/models/base.py).
+
+`XvaSim` features a modular dynamic registry ([`ModelRegistry`](src/xvasim/models/registry.py#L33)) and factories ([`create_ir_model`](src/xvasim/models/registry.py#L175), [`create_credit_model`](src/xvasim/models/registry.py#L195), [`create_fx_model`](src/xvasim/models/registry.py#L215), [`create_inflation_model`](src/xvasim/models/registry.py#L235)) allowing plug-and-play selection of stochastic models for each simulated risk factor. Query the live registry at runtime with [`list_available_models`](src/xvasim/models/registry.py#L255).
 
 | Risk Factor | Stochastic Model | Concrete Class | Registry Keys | Key Parameters |
 | :--- | :--- | :--- | :--- | :--- |
-| **Interest Rate** | Linear Gauss-Markov (LGM) | `LGMModel` | `lgm`, `linear_gauss_markov` | $\kappa_{\text{ann}}$, $\sigma(t)_{\text{ann}}$, Discount Curve |
-| | Hull-White 1-Factor (HW1F) | `HullWhite1FModel` | `hull_white`, `hull_white_1f`, `hw1f` | $a_{\text{ann}}$, $\sigma_{\text{ann}}$, Discount Curve |
-| | Vasicek Short Rate | `VasicekModel` | `vasicek` | $\kappa_{\text{ann}}$, $\theta_{\text{ann}}$, $\sigma_{\text{ann}}$, $r_0$ |
-| | Cox-Ingersoll-Ross (CIR) | `CIRInterestRateModel` | `cir`, `cir_ir`, `cox_ingersoll_ross` | $\kappa_{\text{ann}}$, $\theta_{\text{ann}}$, $\sigma_{\text{ann}}$, $r_0$ |
-| **Foreign Exchange (FX Spot & Volatility)** | Two-Currency Multi-Factor FX | `TwoCurrencyFXModel` | `two_currency`, `cross_currency` | Domestic/foreign IR models, $S_0$, $\sigma_{\text{fx}}$, $3\times3$ correlation |
-| | Garman-Kohlhagen / Black-Scholes | `GarmanKohlhagenFXModel` | `garman_kohlhagen`, `black_scholes`, `gbm` | $S_0$, $\sigma_{\text{fx}}$, $r_d$, $r_f$ (or discount curves) |
-| | Heston Stochastic Volatility FX | `HestonFXModel` | `heston`, `heston_fx` | $S_0$, $v_0$, $\kappa_v$, $\theta_v$, $\sigma_v$, $\rho_{S,v}$, $r_d$, $r_f$ |
-| **Counterparty Credit / Hazard Rate** | Cox-Ingersoll-Ross (CIR) Hazard Rate | `CIRHazardRateModel` | `cir`, `cir_hazard_rate`, `cox_ingersoll_ross` | $\kappa_{\text{ann}}$, $\theta_{\text{ann}}$, $\sigma_{\text{ann}}$, $\lambda_0$ |
-| **Inflation (CPI Index & Real Rates)** | Jarrow-Yildirim (JY) Two-Economy | `JarrowYildirimModel` | `jarrow_yildirim`, `jy`, `two_factor_hw` | Nominal & real IR models, $I_0$, $\sigma_I$, $3\times3$ correlation |
-| | Black CPI Forward Log-Normal | `BlackInflationModel` | `black`, `black_inflation`, `lognormal` | Nominal curve, Real curve, $I_0$, $\sigma_{I,\text{ann}}$ |
+| **Interest Rate** | Linear Gauss-Markov (LGM) | [`LGMModel`](src/xvasim/models/ir/lgm.py#L57) | `lgm`, `linear_gauss_markov` | $\kappa_{\text{ann}}$, $\sigma(t)_{\text{ann}}$, Discount Curve |
+| | Hull-White 1-Factor (HW1F) | [`HullWhite1FModel`](src/xvasim/models/ir/hull_white.py#L53) | `hull_white`, `hull_white_1f`, `hw1f` | $a_{\text{ann}}$, $\sigma_{\text{ann}}$, Discount Curve |
+| | Vasicek Short Rate | [`VasicekModel`](src/xvasim/models/ir/vasicek.py#L49) | `vasicek` | $\kappa_{\text{ann}}$, $\theta_{\text{ann}}$, $\sigma_{\text{ann}}$, $r_0$ |
+| | Cox-Ingersoll-Ross (CIR) | [`CIRInterestRateModel`](src/xvasim/models/ir/cir.py#L51) | `cir`, `cir_ir`, `cox_ingersoll_ross` | $\kappa_{\text{ann}}$, $\theta_{\text{ann}}$, $\sigma_{\text{ann}}$, $r_0$ |
+| **Foreign Exchange (FX Spot & Volatility)** | Two-Currency Multi-Factor FX | [`TwoCurrencyFXModel`](src/xvasim/models/fx/two_currency.py#L49) | `two_currency`, `cross_currency` | Domestic/foreign IR models, $S_0$, $\sigma_{\text{fx}}$, $3\times3$ correlation |
+| | Garman-Kohlhagen / Black-Scholes | [`GarmanKohlhagenFXModel`](src/xvasim/models/fx/garman_kohlhagen.py#L54) | `garman_kohlhagen`, `black_scholes`, `gbm` | $S_0$, $\sigma_{\text{fx}}$, $r_d$, $r_f$ (or discount curves) |
+| | Heston Stochastic Volatility FX | [`HestonFXModel`](src/xvasim/models/fx/heston.py#L60) | `heston`, `heston_fx` | $S_0$, $v_0$, $\kappa_v$, $\theta_v$, $\sigma_v$, $\rho_{S,v}$, $r_d$, $r_f$ |
+| **Counterparty Credit / Hazard Rate** | Cox-Ingersoll-Ross (CIR) Hazard Rate | [`CIRHazardRateModel`](src/xvasim/models/credit/cir.py#L57) | `cir`, `cir_hazard_rate`, `cox_ingersoll_ross` | $\kappa_{\text{ann}}$, $\theta_{\text{ann}}$, $\sigma_{\text{ann}}$, $\lambda_0$ |
+| **Inflation (CPI Index & Real Rates)** | Jarrow-Yildirim (JY) Two-Economy | [`JarrowYildirimModel`](src/xvasim/models/inflation/jarrow_yildirim.py#L102) | `jarrow_yildirim`, `jy`, `two_factor_hw` | Nominal & real IR models, $I_0$, $\sigma_I$, $3\times3$ correlation |
+| | Black CPI Forward Log-Normal | [`BlackInflationModel`](src/xvasim/models/inflation/black_inflation.py#L50) | `black`, `black_inflation`, `lognormal` | Nominal curve, Real curve, $I_0$, $\sigma_{I,\text{ann}}$ |
 
-> `RiskFactorType` also enumerates `EQUITY` and `COMMODITY` risk-factor categories (reserved; no concrete models implemented yet).
-
-### Model Reference
-
-Every model can be constructed from its parameter dataclass (`params=...`) or from individual keyword arguments; defaults are shown below. All model classes are exported from the package root (`from xvasim import ...`).
-
-**Interest rate models (`xvasim.models.ir`)** — subclass `InterestRateModel`; all expose the discount-curve properties `discount_curve_yrs` / `discount_factors`, the curve helpers `interpolate_discount_factor(t)` and `instantaneous_forward(t)`, plus `short_rate(t, state)`, `zero_coupon_bond(t, T, state)`, `discount_path(times, state_paths)`, and `simulate_paths(times, n_paths, ...)`.
-
-- `LGMModel` — `(params=None, *, kappa_ann=0.03, sigma_grid_yrs, sigma_values_ann, discount_curve_yrs, discount_factors)`. Piecewise-constant volatility $\sigma(t)$; helpers `h_function(t)`, `zeta(t)`, `sigma_at(t)`; analytical swaption pricing `swaption_price_normal(...)`; classmethod `calibrate_to_swaptions(...)`. Dataclass `LGMParams`.
-- `HullWhite1FModel` — `(params=None, *, a_ann=0.03, sigma_ann=0.01, discount_curve_yrs, discount_factors)`. Helpers `b_function(t, T)`, `alpha(t)`. Dataclass `HullWhite1FParams`.
-- `VasicekModel` — `(params=None, *, kappa_ann=0.15, theta_ann=0.03, sigma_ann=0.015, r0_ann=0.025, discount_curve_yrs=None, discount_factors=None)`. When no curve is supplied, an analytical model-implied term structure is generated. Dataclass `VasicekParams`.
-- `CIRInterestRateModel` — `(params=None, *, kappa_ann=0.20, theta_ann=0.03, sigma_ann=0.08, r0_ann=0.025, discount_curve_yrs=None, discount_factors=None)`. Simulation uses full truncation (states clamped at 0); non-negative when the Feller condition $2\kappa\theta \ge \sigma^2$ holds. Dataclass `CIRInterestRateParams`.
-
-**Credit model (`xvasim.models.credit`)**
-
-- `CIRHazardRateModel` — `(params=None, *, kappa_ann=0.5, theta_ann=0.03, sigma_ann=0.10, lambda_0_ann=0.02)`. Closed-form `survival_probability(tenors_yrs)`, `marginal_pd(tenors_yrs)`, classmethod `calibrate_from_spreads(credit_spreads_ann, tenors_yrs)`. Dataclass `CIRHazardRateParams`.
-
-**FX models (`xvasim.models.fx`)** — subclass `FXModel`. `simulate_paths(maturity_yrs, n_paths, n_steps, ...)` returns the tuple `(times, x_dom, x_for, fx_spot)` (for Heston, `(times, v_paths, x_dummy, fx_spot)`).
-
-- `TwoCurrencyFXModel` — `(domestic_ir_model, foreign_ir_model, spot_fx, fx_vol_ann, correlation_matrix)`; IR components may be `InterestRateModel` instances or `LGMParams`. Constructors `from_params(...)` and `from_ir_models(...)`. Quanto drift $\rho_{f,S}\sigma_f\sigma_{fx}$ applied to the foreign rate under the domestic measure. Dataclass `TwoCurrencyFXParams`.
-- `GarmanKohlhagenFXModel` — `(params=None, *, spot_fx=1.0, fx_vol_ann=0.10, domestic_rate_ann=0.0, foreign_rate_ann=0.0, discount_curve_domestic_yrs=None, discount_factors_domestic=None, discount_curve_foreign_yrs=None, discount_factors_foreign=None)`. Curve-override-capable `domestic_discount_factor(t)` / `foreign_discount_factor(t)`, `forward_rate(T)`, closed-form `closed_form_option_price(...)`; `from_params(...)`. Dataclass `GarmanKohlhagenFXParams`.
-- `HestonFXModel` — `(params=None, *, spot_fx=1.0, v_0=0.04, kappa_ann=2.0, theta_ann=0.04, sigma_v_ann=0.20, rho=-0.5, domestic_rate_ann=0.0, foreign_rate_ann=0.0, discount_curve_*_yrs=None, discount_factors_*=None)`. Semi-analytical `closed_form_option_price(...)` (put via put-call parity), `is_feller_satisfied`, `num_factors == 2`; `from_params(...)`. Dataclass `HestonFXParams`.
-
-**Inflation models (`xvasim.models.inflation`)** — subclass `InflationModel`. `simulate_paths(...)` returns an `InflationSimulationResult` with fields `times`, `nominal_states`, `real_states`, `cpi_index`, `nominal_short_rates`, `real_short_rates`, `nominal_discount_factors`; it also supports 4-tuple unpacking: `times, x_nom, x_real, cpi = result`.
-
-- `JarrowYildirimModel` — `(nominal_ir_model, real_ir_model, base_cpi=100.0, cpi_vol_ann=0.02, correlation_matrix=None)` (default: 3×3 identity). `forward_cpi(T)`, `zero_coupon_inflation_swap_rate(T)`, `total_variance_at(T)`; constructor `from_ir_models(...)`. Dataclass `JarrowYildirimParams`.
-- `BlackInflationModel` — `(params=None, *, nominal_discount_curve_yrs, nominal_discount_factors, real_discount_curve_yrs, real_discount_factors, base_cpi=100.0, cpi_vol_ann=0.02)`. `interpolate_nominal_df(t)` / `interpolate_real_df(t)`, `forward_cpi(T)`, `zero_coupon_inflation_swap_rate(T)`, closed-form `price_consumer_price_index_option_analytical(...)`; `from_params(...)`. Dataclass `BlackInflationParams`.
+[`RiskFactorType`](src/xvasim/models/base.py#L29) also enumerates `EQUITY` and `COMMODITY` risk-factor categories (reserved for future asset classes). The enum and the [`StochasticModel`](src/xvasim/models/base.py#L49), [`InterestRateModel`](src/xvasim/models/base.py#L70), [`CreditModel`](src/xvasim/models/base.py#L235), [`FXModel`](src/xvasim/models/base.py#L287) and [`InflationModel`](src/xvasim/models/base.py#L340) base classes live in [`src/xvasim/models/base.py`](src/xvasim/models/base.py).
 
 ---
 
-## ⚡ Quasi-Monte Carlo (QMC) & Variance Reduction
+## 🔍 Comprehensive Codebase Tour & Implementation Guide
 
-`XvaSim` provides built-in low-discrepancy sequences to accelerate Monte Carlo convergence and minimize simulation noise:
+This section provides an in-depth walkthrough of every module, subsystem, and algorithm in `XvaSim`, linking each concept directly to its implementation in the code.
 
-| Sequence Generator | `RandomSequenceType` Member / Alias | Description |
-| :--- | :--- | :--- |
-| **Sobol** | `RandomSequenceType.SOBOL` / `"sobol"` | Scrambled Sobol sequence with Owen scrambling for unbiased error estimation. |
-| **Halton** | `RandomSequenceType.HALTON` / `"halton"` | Generalized scrambled Halton sequence. |
-| **Latin Hypercube** | `RandomSequenceType.LATIN_HYPERCUBE` / `"lhs"` | Stratified Latin Hypercube Sampling (LHS). |
-| **Pseudo-Random** | `RandomSequenceType.PSEUDO` / `"pseudo"` | Standard NumPy PRNG (`default_rng`). |
+### 1. Package Root & Entry Point: [`src/xvasim/__init__.py`](src/xvasim/__init__.py)
 
-All pricing functions and model path simulators accept `random_type`, `seed`, and `scramble`. Use `compare_t0_npv_fitting` to benchmark convergence across generators.
+The package root exposes the unified public API of `XvaSim`. It imports and re-exports all essential classes, functions, and models, enforcing an alphabetically sorted [`__all__`](src/xvasim/__init__.py#L144-L269) list. Consumers can import any model, pricer, adjustment, or backend utility directly:
+
+```python
+from xvasim import (
+    HullWhite1FModel,
+    LGMModel,
+    Portfolio,
+    compute_cva,
+    compute_portfolio_xva,
+    compute_total_xva,
+    price_interest_rate_swap,
+)
+```
+
+### 2. Hardware Acceleration & Tensor Backend: [`src/xvasim/backend.py`](src/xvasim/backend.py)
+
+`XvaSim` is engineered to run seamlessly across CPU and GPU hardware without forcing hard dependencies on heavy external frameworks.
+
+- **Backend Enumeration**: [`BackendType`](src/xvasim/backend.py#L52) identifies supported backends: `NUMPY`, `TORCH`, `CUPY`, and `JAX`.
+- **Abstract Specification**: [`TensorBackend`](src/xvasim/backend.py#L112) defines the hardware-agnostic tensor API covering array construction ([`array`](src/xvasim/backend.py#L140), [`asarray`](src/xvasim/backend.py#L147), [`zeros`](src/xvasim/backend.py#L154), [`linspace`](src/xvasim/backend.py#L168)), element-wise math ([`exp`](src/xvasim/backend.py#L214), [`log`](src/xvasim/backend.py#L221), [`sqrt`](src/xvasim/backend.py#L226)), reductions ([`diff`](src/xvasim/backend.py#L175), [`cumsum`](src/xvasim/backend.py#L182), [`mean`](src/xvasim/backend.py#L200)), linear algebra ([`matmul`](src/xvasim/backend.py#L246), [`cholesky`](src/xvasim/backend.py#L251)), and random variate generation ([`standard_normal`](src/xvasim/backend.py#L256)).
+- **Concrete Implementations**:
+  - [`NumPyBackend`](src/xvasim/backend.py#L263): Default CPU backend wrapping NumPy and `np.random.default_rng`.
+  - [`PyTorchBackend`](src/xvasim/backend.py#L371): PyTorch execution supporting CPU, CUDA, and Apple Silicon MPS devices with zero-copy NumPy interoperability.
+  - [`CuPyBackend`](src/xvasim/backend.py#L513): Native NVIDIA CUDA GPU acceleration using CuPy.
+  - [`JAXBackend`](src/xvasim/backend.py#L628): XLA-compiled accelerated CPU, GPU, and TPU execution using JAX.
+- **Backend Management**:
+  - [`is_backend_available`](src/xvasim/backend.py#L86): Non-destructive check verifying whether a package (`torch`, `cupy`, `jax`) is installed without importing it.
+  - [`available_backends`](src/xvasim/backend.py#L107): Lists all backends currently installed on the host machine.
+  - [`get_backend`](src/xvasim/backend.py#L757): Retrieves the active backend or instantiates a backend for a specified device.
+  - [`set_backend`](src/xvasim/backend.py#L791): Sets the global default backend.
+  - [`use_backend`](src/xvasim/backend.py#L803): Context manager that activates a scoped backend in thread-local storage (`_THREAD_LOCAL`).
+
+### 3. Numba JIT Numerical Acceleration: [`src/xvasim/jit.py`](src/xvasim/jit.py)
+
+Hot simulation loops and calibration objectives are compiled into native machine code using Numba:
+
+- **Compilation Fallback**: Lines [`L50-L69`](src/xvasim/jit.py#L50-L69) inspect Numba availability. If Numba is absent or disabled via `NUMBA_DISABLE_JIT=1`, a transparent no-op decorator is substituted, ensuring complete functionality on pure Python environments.
+- **Compiled Credit Kernels**:
+  - [`credit_survival_probability_kernel`](src/xvasim/jit.py#L78): JIT-compiled closed-form CIR survival probabilities $P_{\text{surv}}(0, t)$ evaluated on 1D contiguous arrays.
+  - [`credit_calibration_objective_kernel`](src/xvasim/jit.py#L127): Evaluates the sum-of-squares objective function during L-BFGS-B optimization directly over numeric arrays without Python object allocation.
+- **Compiled Simulation Stepping Kernels**:
+  - [`cir_simulate_paths_kernel`](src/xvasim/jit.py#L169): Vectorized Euler-Maruyama stepping with Full Truncation ensuring non-negative hazard/interest rates.
+  - [`lgm_simulate_paths_kernel`](src/xvasim/jit.py#L211): Gaussian state stepping with mean-reversion decay $e^{-\kappa \Delta t} \approx 1 - \kappa \Delta t$ and piecewise volatility scaling.
+  - [`vasicek_simulate_paths_kernel`](src/xvasim/jit.py#L247): Ornstein-Uhlenbeck short-rate stepping.
+  - [`hull_white_simulate_paths_kernel`](src/xvasim/jit.py#L284): Gaussian short rate stepping incorporating time-dependent drift $\theta(t)$.
+  - [`heston_simulate_paths_kernel`](src/xvasim/jit.py#L324): Couples the spot FX process with the CIR variance process using the Lord et al. Full Truncation scheme and correlated Brownian draws.
+- **Discount Path Integration**:
+  - [`discount_path_kernel`](src/xvasim/jit.py#L403): Vectorized trapezoidal numerical integration computing cumulative path-wise discount factors $D(0, t_j) = \exp\left(-\int_0^{t_j} r(s)ds\right)$ in a single native pass.
+- **Generic Dispatcher**:
+  - [`simulate_model_paths_kernel`](src/xvasim/jit.py#L453): Dispatches model type strings (`"cir"`, `"lgm"`, `"vasicek"`, `"hull_white"`, `"heston"`) to their compiled stepping routines.
+
+### 4. Quasi-Monte Carlo (QMC) & Variance Reduction: [`src/xvasim/qmc.py`](src/xvasim/qmc.py)
+
+Low-discrepancy quasi-random sequences provide faster numerical convergence ($O(N^{-1})$ vs standard PRNG $O(N^{-1/2})$):
+
+- **Sequence Types**: [`RandomSequenceType`](src/xvasim/qmc.py#L45) enumerates `PSEUDO`, `SOBOL`, `HALTON`, and `LATIN_HYPERCUBE`.
+- **Thread-Safe LRU Cache**: [`QMCSequenceCache`](src/xvasim/qmc.py#L109) maintains an LRU dictionary protected by a mutex lock, tracking hits, misses, and eviction. Access via [`get_qmc_cache`](src/xvasim/qmc.py#L213) and [`clear_qmc_cache`](src/xvasim/qmc.py#L218).
+- **Stateful Sequence Generator**: [`QMCSequenceGenerator`](src/xvasim/qmc.py#L223) tracks state across consecutive simulation batches, drawing progressive samples via [`draw`](src/xvasim/qmc.py#L281) and Brownian increments via [`draw_increments`](src/xvasim/qmc.py#L307).
+- **Variate Generation**:
+  - [`generate_normal_draws`](src/xvasim/qmc.py#L373): Draws samples from the unit hypercube $[0, 1)^d$ and maps them to standard normal variates using the inverse Gaussian CDF $\Phi^{-1}$ (`scipy.special.ndtri`). Applies Owen scrambling to Sobol/Halton sequences for unbiased Monte Carlo error estimation.
+  - [`cached_normal_draws`](src/xvasim/qmc.py#L344): Generates or returns cached draws to accelerate Greek bump-and-reval sensitivities.
+  - [`generate_brownian_increments`](src/xvasim/qmc.py#L483): Produces scaled Brownian increments $\Delta W_k = Z_k \sqrt{\Delta t_k}$ across single- or multi-factor processes.
+- **Convergence Benchmarking**:
+  - [`compare_t0_npv_fitting`](src/xvasim/qmc.py#L528): Compares empirical variance, standard error, and Variance Reduction Factor (VRF) across pseudo-random and quasi-random generators.
+
+### 5. Day Count & Date Utilities: [`src/xvasim/utils.py`](src/xvasim/utils.py)
+
+- [`dates_to_years`](src/xvasim/utils.py#L6): Converts arbitrary date representations (ISO string, `datetime.date`, `numpy.datetime64`) into year fractions using the standard ACT/365.25 market convention relative to a reference valuation date.
+
+### 6. Modular Stochastic Models Framework: [`src/xvasim/models/`](src/xvasim/models/)
+
+A decoupled, pluggable architecture allows any stochastic process to drive interest rates, FX spot, credit spreads, or inflation.
+
+#### Base Interfaces: [`src/xvasim/models/base.py`](src/xvasim/models/base.py)
+- [`RiskFactorType`](src/xvasim/models/base.py#L29): Enum for asset classes (`INTEREST_RATE`, `FX`, `CREDIT`, `INFLATION`, `EQUITY`, `COMMODITY`).
+- [`StochasticModel`](src/xvasim/models/base.py#L49): ABC requiring `risk_factor_type`, `model_name`, and `num_factors`.
+- [`InterestRateModel`](src/xvasim/models/base.py#L70): Base contract for 1-factor short-rate and state models. Exposes base discount curve properties ([`discount_curve_yrs`](src/xvasim/models/base.py#L84), [`discount_factors`](src/xvasim/models/base.py#L90)), curve log-linear interpolation ([`interpolate_discount_factor`](src/xvasim/models/base.py#L95)), forward rates ([`instantaneous_forward`](src/xvasim/models/base.py#L125)), short rates ([`short_rate`](src/xvasim/models/base.py#L143)), zero-coupon bonds ([`zero_coupon_bond`](src/xvasim/models/base.py#L159)), discount paths ([`discount_path`](src/xvasim/models/base.py#L173)), and simulation ([`simulate_paths`](src/xvasim/models/base.py#L190)).
+- [`CreditModel`](src/xvasim/models/base.py#L235): Base contract for hazard rate models with [`survival_probability`](src/xvasim/models/base.py#L261), [`marginal_pd`](src/xvasim/models/base.py#L273), and spread calibration ([`calibrate_from_spreads`](src/xvasim/models/base.py#L244)).
+- [`FXModel`](src/xvasim/models/base.py#L287): Base contract for FX market models requiring [`spot_fx`](src/xvasim/models/base.py#L295), domestic discount factor ([`domestic_discount_factor`](src/xvasim/models/base.py#L301)), foreign discount factor ([`foreign_discount_factor`](src/xvasim/models/base.py#L313)), and path simulation ([`simulate_paths`](src/xvasim/models/base.py#L325)).
+- [`InflationModel`](src/xvasim/models/base.py#L340): Base contract for CPI and inflation models with [`base_cpi`](src/xvasim/models/base.py#L348), forward CPI ([`forward_cpi`](src/xvasim/models/base.py#L354)), par ZCIS swap rate ([`zero_coupon_inflation_swap_rate`](src/xvasim/models/base.py#L366)), and joint path simulation ([`simulate_paths`](src/xvasim/models/base.py#L381)).
+
+#### Dynamic Registry & Factory: [`src/xvasim/models/registry.py`](src/xvasim/models/registry.py)
+- [`ModelRegistry`](src/xvasim/models/registry.py#L33): Central thread-safe dictionary mapping `(RiskFactorType, model_name)` pairs to concrete model classes. Decorate any subclass with `@ModelRegistry.register("interest_rate", "my_model")` to register it dynamically.
+- Factories: [`create_ir_model`](src/xvasim/models/registry.py#L175), [`create_credit_model`](src/xvasim/models/registry.py#L195), [`create_fx_model`](src/xvasim/models/registry.py#L215), [`create_inflation_model`](src/xvasim/models/registry.py#L235).
+- Introspection: [`list_available_models`](src/xvasim/models/registry.py#L255) returns registered names by risk factor.
+
+#### Concrete Interest Rate Models: [`src/xvasim/models/ir/`](src/xvasim/models/ir/)
+- **Linear Gauss-Markov (LGM)**: [`LGMModel`](src/xvasim/models/ir/lgm.py#L57) and [`LGMParams`](src/xvasim/models/ir/lgm.py#L28). Formulates zero-coupon bonds via Gaussian state variable $x(t)$. Exposes helpers [`h_function`](src/xvasim/models/ir/lgm.py#L176), [`zeta`](src/xvasim/models/ir/lgm.py#L191), [`sigma_at`](src/xvasim/models/ir/lgm.py#L225), analytical normal swaptions [`swaption_price_normal`](src/xvasim/models/ir/lgm.py#L303), swaption calibration [`calibrate_to_swaptions`](src/xvasim/models/ir/lgm.py#L240), and state simulation [`simulate_paths`](src/xvasim/models/ir/lgm.py#L388).
+- **Hull-White 1-Factor (HW1F)**: [`HullWhite1FModel`](src/xvasim/models/ir/hull_white.py#L53) and [`HullWhite1FParams`](src/xvasim/models/ir/hull_white.py#L33). Exactly fits the input term structure via analytical $B(t, T)$ ([`b_function`](src/xvasim/models/ir/hull_white.py#L125)) and $\alpha(t)$ ([`alpha`](src/xvasim/models/ir/hull_white.py#L140)).
+- **Vasicek Short Rate**: [`VasicekModel`](src/xvasim/models/ir/vasicek.py#L49) and [`VasicekParams`](src/xvasim/models/ir/vasicek.py#L28). Mean-reverting Ornstein-Uhlenbeck short rate with closed-form term structure generation when no curve is provided.
+- **Cox-Ingersoll-Ross (CIR)**: [`CIRInterestRateModel`](src/xvasim/models/ir/cir.py#L51) and [`CIRInterestRateParams`](src/xvasim/models/ir/cir.py#L28). Non-negative square-root diffusion with Feller condition checking ([`is_feller_satisfied`](src/xvasim/models/ir/cir.py#L120)).
+
+#### Concrete Credit Model: [`src/xvasim/models/credit/`](src/xvasim/models/credit/)
+- **CIR Hazard Rate**: [`CIRHazardRateModel`](src/xvasim/models/credit/cir.py#L57) and [`CIRHazardRateParams`](src/xvasim/models/credit/cir.py#L28). Closed-form survival curve $P_{\text{surv}}(0, t) = A(t)\exp(-B(t)\lambda_0)$ ([`survival_probability`](src/xvasim/models/credit/cir.py#L104)), marginal default probabilities ([`marginal_pd`](src/xvasim/models/credit/cir.py#L127)), and self-calibration via L-BFGS-B ([`calibrate_from_spreads`](src/xvasim/models/credit/cir.py#L152)).
+
+#### Concrete FX Models: [`src/xvasim/models/fx/`](src/xvasim/models/fx/)
+- **Two-Currency Multi-Factor**: [`TwoCurrencyFXModel`](src/xvasim/models/fx/two_currency.py#L49) and [`TwoCurrencyFXParams`](src/xvasim/models/fx/two_currency.py#L26). Couples domestic interest rates, foreign interest rates, and spot FX with a full $3\times3$ correlation matrix. Adjusts foreign rate drift for quanto effects under the domestic measure ($\rho_{f, S} \sigma_f \sigma_{\text{fx}}$). Supports arbitrary decoupled IR models via [`from_ir_models`](src/xvasim/models/fx/two_currency.py#L88).
+- **Garman-Kohlhagen (Black-Scholes FX)**: [`GarmanKohlhagenFXModel`](src/xvasim/models/fx/garman_kohlhagen.py#L54) and [`GarmanKohlhagenFXParams`](src/xvasim/models/fx/garman_kohlhagen.py#L27). Log-normal spot FX with flat rates or discount curve overrides. Analytical European option pricing via [`closed_form_option_price`](src/xvasim/models/fx/garman_kohlhagen.py#L168).
+- **Heston Stochastic Volatility**: [`HestonFXModel`](src/xvasim/models/fx/heston.py#L60) and [`HestonFXParams`](src/xvasim/models/fx/heston.py#L26). 2-factor model coupling spot FX with a CIR variance process $v(t)$ and correlation $\rho_{S, v}$. Semi-analytical option pricing via [`closed_form_option_price`](src/xvasim/models/fx/heston.py#L195). Self-calibration to market Risk Reversal and Butterfly quotes via [`calibrate_to_rr_bf`](src/xvasim/models/fx/heston.py#L213), market quote conversion via [`convert_rr_bf_to_strikes_and_vols`](src/xvasim/models/fx/heston.py#L799), and Malz (1997) continuous delta smile via [`malz_delta_smile`](src/xvasim/models/fx/heston.py#L999).
+
+#### Concrete Inflation Models: [`src/xvasim/models/inflation/`](src/xvasim/models/inflation/)
+- **Jarrow-Yildirim (JY)**: [`JarrowYildirimModel`](src/xvasim/models/inflation/jarrow_yildirim.py#L102) and [`JarrowYildirimParams`](src/xvasim/models/inflation/jarrow_yildirim.py#L80). 3-factor system coupling nominal rate, real rate (with foreign quanto drift), and CPI index $I(t)$ under the nominal measure. Evaluates forward CPI ([`forward_cpi`](src/xvasim/models/inflation/jarrow_yildirim.py#L184)) and par swap rates ([`zero_coupon_inflation_swap_rate`](src/xvasim/models/inflation/jarrow_yildirim.py#L215)). Returns [`InflationSimulationResult`](src/xvasim/models/inflation/jarrow_yildirim.py#L35) supporting 4-tuple unpacking (`times, x_nom, x_real, cpi`).
+- **Black CPI Forward**: [`BlackInflationModel`](src/xvasim/models/inflation/black_inflation.py#L50) and [`BlackInflationParams`](src/xvasim/models/inflation/black_inflation.py#L27). Martingale forward-CPI log-normal model with nominal and real discount curves. Analytical ZCIS rates ([`zero_coupon_inflation_swap_rate`](src/xvasim/models/inflation/black_inflation.py#L129)) and CPI options ([`price_consumer_price_index_option_analytical`](src/xvasim/models/inflation/black_inflation.py#L143)).
+
+### 7. Derivative Pricing Engine: [`src/xvasim/pricing_engine.py`](src/xvasim/pricing_engine.py)
+
+Contains primary Monte Carlo pricers and analytical closed-form benchmarks:
+
+- **Data Containers & Enums**:
+  - [`OptionType`](src/xvasim/pricing_engine.py#L140): `CALL` and `PUT`.
+  - [`SwapLegType`](src/xvasim/pricing_engine.py#L152): `FIXED` and `FLOATING`.
+  - [`PricingResult`](src/xvasim/pricing_engine.py#L169): Standard dictionary with attribute access (`res.price`, `res.std_error`, `res.analytical_benchmark_price`).
+- **Interest Rate Derivatives**:
+  - Vanilla IRS: [`price_interest_rate_swap`](src/xvasim/pricing_engine.py#L2050) & [`benchmark_price_interest_rate_swap`](src/xvasim/pricing_engine.py#L2009).
+  - Forward Rate Agreement (FRA): [`price_forward_rate_agreement`](src/xvasim/pricing_engine.py#L2288) & [`benchmark_price_forward_rate_agreement`](src/xvasim/pricing_engine.py#L2247).
+  - European Swaption: [`price_swaption`](src/xvasim/pricing_engine.py#L2447) & [`benchmark_price_swaption`](src/xvasim/pricing_engine.py#L2398). Exact LGM benchmark evaluates the conditional expectation $\mathbb{E}^{\mathbb{Q}}[D(0, T_0) \mid x(T_0)]$ via [`_lgm_swaption_benchmark`](src/xvasim/pricing_engine.py#L2636) with a kink-aware Gauss-Legendre split at the exercise boundary.
+  - Bermudan Swaption: [`price_bermudan_swaption`](src/xvasim/pricing_engine.py#L3847) & [`benchmark_price_bermudan_swaption`](src/xvasim/pricing_engine.py#L3783). Exact LGM state-space backward induction ([`_lgm_bermudan_benchmark`](src/xvasim/pricing_engine.py#L3453)) on the rolling $T$-forward state with Gaussian-smoother continuation and critical exercise boundary extraction ([`_first_sign_change`](src/xvasim/pricing_engine.py#L3435)). Model-agnostic cross-fitted Longstaff-Schwartz LSM pricer ([`_bermudan_lsm_price`](src/xvasim/pricing_engine.py#L3692)).
+  - Cap / Floor: [`price_cap_floor`](src/xvasim/pricing_engine.py#L2942) & [`benchmark_price_cap_floor`](src/xvasim/pricing_engine.py#L2857). Exact LGM caplet valuation via 2D Gauss-Hermite over $(x(T_i), I(T_{i+1}))$ via [`_lgm_joint_moments`](src/xvasim/pricing_engine.py#L2763).
+  - STIR Future: [`price_stir_future`](src/xvasim/pricing_engine.py#L3222) & [`benchmark_price_stir_future`](src/xvasim/pricing_engine.py#L3149). Evaluates expected forward rate $\mathbb{E}[L]$ without discounting via 1D Gauss-Hermite, reporting the convexity adjustment.
+- **Credit Derivatives**:
+  - Single-Name CDS: [`price_credit_default_swap`](src/xvasim/pricing_engine.py#L4033) & [`benchmark_price_credit_default_swap`](src/xvasim/pricing_engine.py#L3973). Evaluates protection and premium legs using survival probabilities, par-spread extraction, and optional IR discounting.
+- **Cross-Currency & FX Derivatives**:
+  - Cross-Currency Swap: [`price_cross_currency_swap`](src/xvasim/pricing_engine.py#L4236) & [`benchmark_price_cross_currency_swap`](src/xvasim/pricing_engine.py#L4170). Multi-currency fixed/floating swap with optional principal notional exchanges.
+  - FX Forward: [`price_foreign_exchange_forward`](src/xvasim/pricing_engine.py#L651) & [`benchmark_price_foreign_exchange_forward`](src/xvasim/pricing_engine.py#L589). Covered Interest Parity (CIP) pricing.
+  - European FX Option: [`price_foreign_exchange_option`](src/xvasim/pricing_engine.py#L862) & [`benchmark_price_foreign_exchange_option`](src/xvasim/pricing_engine.py#L749). Garman-Kohlhagen and Heston semi-analytical benchmarks.
+  - FX Digital Option: [`price_digital_option`](src/xvasim/pricing_engine.py#L1130) & [`benchmark_price_digital_option`](src/xvasim/pricing_engine.py#L1002). Cash-or-nothing and asset-or-nothing digitals with zero-volatility intrinsic fallbacks.
+- **Inflation Derivatives**:
+  - Zero-Coupon Inflation Swap: [`price_zero_coupon_inflation_swap`](src/xvasim/pricing_engine.py#L1585) & [`benchmark_price_zero_coupon_inflation_swap`](src/xvasim/pricing_engine.py#L1311).
+  - Year-on-Year Inflation Swap: [`price_year_on_year_inflation_swap`](src/xvasim/pricing_engine.py#L1667) & [`benchmark_price_year_on_year_inflation_swap`](src/xvasim/pricing_engine.py#L1471). Black drift-less forward-CPI pricing and Jarrow-Yildirim real-rate variance / real-CPI covariance convexity adjustment.
+  - CPI Option: [`price_consumer_price_index_option`](src/xvasim/pricing_engine.py#L1871) & [`benchmark_price_consumer_price_index_option`](src/xvasim/pricing_engine.py#L1771).
+- **Calibration Helpers**:
+  - [`calibrate_ir_model_to_swaptions`](src/xvasim/pricing_engine.py#L450): Model-agnostic calibration of piecewise volatility $\sigma(t)$ to market normal ATM swaption volatilities.
+  - [`calibrate_fx_model_to_rr_bf`](src/xvasim/pricing_engine.py#L552): Model-agnostic calibration of FX models (Heston, Garman-Kohlhagen) to market Risk Reversal ($\text{RR}_{25}$, $\text{RR}_{10}$) and Butterfly ($\text{BF}_{25}$, $\text{BF}_{10}$) quotes.
+
+### 8. Portfolio, Netting Sets & CSA Collateral: [`src/xvasim/portfolio.py`](src/xvasim/portfolio.py)
+
+Bridges derivative pricing and counterparty risk aggregation:
+
+- **Trade Protocol**: Structural protocol [`Trade`](src/xvasim/portfolio.py#L87) requiring `trade_id`, `maturity_yrs`, `notional`, and conditional path valuation `value_paths(sim)`.
+- **Concrete Trades**:
+  - [`FXForwardTrade`](src/xvasim/portfolio.py#L148): Foreign exchange forward contract.
+  - [`FXEuropeanOptionTrade`](src/xvasim/portfolio.py#L177): European call/put FX option.
+- **Market Simulation**:
+  - [`MarketSimulation`](src/xvasim/portfolio.py#L223): Frozen dataclass packaging shared simulated state arrays (times, discount curves, FX spot).
+  - [`simulate_market`](src/xvasim/portfolio.py#L578): Generates market paths from any registered FX model.
+- **CSA Collateral Agreements**:
+  - [`CSA`](src/xvasim/portfolio.py#L394): Bilateral collateral parameters: receiving threshold (`threshold_recv`), posting threshold (`threshold_post`), Minimum Transfer Amount (`mta`), and `independent_amount`, plus extended collateral modelling: collateral reinvestment (`reinvestment_rate_ann`) and initial-margin segregation (`im_segregated`).
+  - [`compute_collateral_balance`](src/xvasim/portfolio.py#L432): Calculates the net path-wise posted/received collateral balance $C_{i,j}$ honoring bilateral thresholds and the MTA dead-band.
+  - **Extended CSA modelling**:
+    - **Rehypothecation**: Collateral balances held by the firm may be reinvested in its investment book at the annualised rate `reinvestment_rate_ann`. When positive, the rate supersedes the collateral remuneration rate for the COLVA remuneration leg (funding cost of posted collateral is unchanged).
+    - **Initial-margin segregation**: When `im_segregated=True`, posted initial margin is segregated (held by the central counterparty) and excluded from CSA collateral netting; the unnetted exposure is instead accounted for through the funding/IM stack (MVA).
+- **Portfolio & Netting**:
+  - [`Portfolio`](src/xvasim/portfolio.py#L457): Netting set container enforcing duplicate trade ID validation and optional CSA agreement.
+  - [`PortfolioExposureResult`](src/xvasim/portfolio.py#L533): Dataclass containing per-trade MTM, net portfolio MTM, uncollateralized exposure, collateral balance, and collateralized credit exposure $\max(\text{MTM}_{i,j} - C_{i,j}, 0)$.
+  - [`compute_portfolio_exposure`](src/xvasim/portfolio.py#L673): Evaluates trades on simulated market paths and aggregates netted exposure.
+  - [`simulate_portfolio_exposure`](src/xvasim/portfolio.py#L760): Simulates market paths and computes netted exposure in a single call.
+- **End-to-End Portfolio XVA Ledger**:
+  - [`compute_portfolio_xva`](src/xvasim/portfolio.py#L816): Runs the full workflow: market simulation $\to$ portfolio exposure $\to$ CSA collateral balance $\to$ CIR credit calibration $\to$ full XVA ledger (CVA, DVA, FVA with FCA/FBA, KVA, MVA, COLVA) + exposure profile (EE, EPE, PFE percentiles).
+
+### 9. CVA & Valuation Adjustments (XVA) Engine: [`src/xvasim/cva_engine.py`](src/xvasim/cva_engine.py)
+
+The analytical and Monte Carlo calculation suite for all regulatory and economic valuation adjustments:
+
+- **Credit Calibration & Marginal PDs**:
+  - [`compute_marginal_pd`](src/xvasim/cva_engine.py#L149): Calibrates the CIR hazard rate model against market credit spreads and extracts discrete-bucket marginal default probabilities $\Delta \text{PD}_j = P_{\text{surv}}(0, t_{j-1}) - P_{\text{surv}}(0, t_j)$.
+- **Counterparty Exposure Profiling**:
+  - [`compute_exposure_profile`](src/xvasim/cva_engine.py#L991): Computes Expected Exposure (EE), Expected Positive Exposure (EPE), Expected Negative Exposure (ENE), Effective EPE, Peak Potential Future Exposure (Max PFE), and arbitrary quantile curves ($95\%$, $99\%$).
+- **Valuation Adjustment Calculations**:
+  - **CVA**: [`compute_cva`](src/xvasim/cva_engine.py#L186) aggregates counterparty credit risk across exposure, marginal PD, discount factor, and Loss Given Default (LGD). Memory-efficient chunked streaming via [`compute_cva_chunked`](src/xvasim/cva_engine.py#L262).
+  - **DVA**: [`compute_dva`](src/xvasim/cva_engine.py#L328) prices own-default benefit on negative exposure.
+  - **FVA**: [`compute_fva`](src/xvasim/cva_engine.py#L409) calculates funding costs and benefits, decomposing into **FCA** (funding cost on positive exposure / borrowing spread) and **FBA** (funding benefit on negative exposure / deposit spread).
+  - **KVA**: [`compute_kva`](src/xvasim/cva_engine.py#L504) prices the cost of holding regulatory capital (CCAR / Basel capital charge on EPE).
+  - **MVA**: [`compute_mva`](src/xvasim/cva_engine.py#L578) evaluates the cost of funding posted initial margin $\text{IM} = \alpha \times \text{PFE}(p)$.
+  - **COLVA**: [`compute_colva`](src/xvasim/cva_engine.py#L661) evaluates collateral funding adjustments on the CSA collateral balance $C_{i,j}$, split into funding cost (`colva_funding`) and remuneration benefit (`colva_remuneration`). The remuneration leg uses the collateral reinvestment rate (`collateral_reinvestment_rate_ann`) when rehypothecation applies.
+- **Master XVA Aggregator**:
+  - [`compute_total_xva`](src/xvasim/cva_engine.py#L759): Executes a single-pass vector aggregation returning `{cva, dva, fca, fba, fva, kva, mva, colva, colva_funding, colva_remuneration, total_xva}` where $\text{Total} = \text{CVA} - \text{DVA} + \text{FVA} + \text{KVA} + \text{MVA} + \text{COLVA}$.
+
+### 10. Forward-Mode Automatic Differentiation Greeks: [`src/xvasim/greeks.py`](src/xvasim/greeks.py)
+
+Computes exact risk sensitivities without finite-difference noise or re-simulation:
+
+- **Dual Number Arithmetic**:
+  - [`Dual`](src/xvasim/greeks.py#L53): First-order dual number carrying value $v$ and gradient $g$ ($x + \epsilon g$).
+  - [`Dual2`](src/xvasim/greeks.py#L99): Second-order dual number carrying value $v$, gradient $g$, and Hessian diagonal $h$ ($x + \epsilon_1 g + \tfrac{1}{2}\epsilon_1^2 h$).
+- **Mathematical Chain Rules**: Hand-crafted exact derivatives for [`dual_exp`](src/xvasim/greeks.py#L304), [`dual_log`](src/xvasim/greeks.py#L319), [`dual_sqrt`](src/xvasim/greeks.py#L334), [`dual_erf`](src/xvasim/greeks.py#L338), [`dual_norm_cdf`](src/xvasim/greeks.py#L354), [`dual_relu`](src/xvasim/greeks.py#L370), and [`dual_mean`](src/xvasim/greeks.py#L383).
+- **Public Greeks API**:
+  - [`compute_greeks`](src/xvasim/greeks.py#L621): Evaluates Greeks via `"autodiff"` (exact analytical forward AD through closed-form pricing) or `"monte_carlo"` (pathwise AD on frozen QMC draws with standard error).
+  - [`GreeksResult`](src/xvasim/greeks.py#L776): Result container supporting dict and attribute access for `delta`, `gamma`, `vega`, `rho_domestic`, and `rho_foreign`.
+
+### 11. Test Suite Architecture: [`tests/`](tests/)
+
+The test suite ensures mathematical correctness, numerical stability, and API conformance across 456 automated tests:
+
+- **Shared Fixtures & Helpers**:
+  - [`tests/conftest.py`](tests/conftest.py): Pytest configuration, random seeds, and standard curve fixtures.
+  - [`tests/helpers/assertions.py`](tests/helpers/assertions.py): Statistical assertions (`assert_mc_price_close_to_benchmark`, `assert_symmetric_matrix`).
+  - [`tests/helpers/test_curves.py`](tests/helpers/test_curves.py): Flat, upward, and downward test discount curves.
+- **Unit Tests (`tests/unit/`)**:
+  - `models/`: Isolated tests for base contracts ([`test_base.py`](tests/unit/models/test_base.py)), registry ([`test_registry.py`](tests/unit/models/test_registry.py)), IR models ([`test_lgm.py`](tests/unit/models/ir/test_lgm.py), [`test_hull_white.py`](tests/unit/models/ir/test_hull_white.py), [`test_vasicek.py`](tests/unit/models/ir/test_vasicek.py), [`test_cir_ir.py`](tests/unit/models/ir/test_cir_ir.py)), credit models ([`test_cir_credit.py`](tests/unit/models/credit/test_cir_credit.py)), FX models ([`test_two_currency.py`](tests/unit/models/fx/test_two_currency.py), [`test_garman_kohlhagen.py`](tests/unit/models/fx/test_garman_kohlhagen.py), [`test_heston.py`](tests/unit/models/fx/test_heston.py)), and inflation models ([`test_black_inflation.py`](tests/unit/models/inflation/test_black_inflation.py), [`test_jarrow_yildirim.py`](tests/unit/models/inflation/test_jarrow_yildirim.py)).
+  - `pricing/`: Dedicated test suites for each pricer and benchmark ([`test_irs.py`](tests/unit/pricing/test_irs.py), [`test_fra.py`](tests/unit/pricing/test_fra.py), [`test_swaption.py`](tests/unit/pricing/test_swaption.py), [`test_bermudan_swaption.py`](tests/unit/pricing/test_bermudan_swaption.py), [`test_cap_floor.py`](tests/unit/pricing/test_cap_floor.py), [`test_stir_future.py`](tests/unit/pricing/test_stir_future.py), [`test_cds.py`](tests/unit/pricing/test_cds.py), [`test_xccy.py`](tests/unit/pricing/test_xccy.py), [`test_fx_forward.py`](tests/unit/pricing/test_fx_forward.py), [`test_fx_option.py`](tests/unit/pricing/test_fx_option.py), [`test_fx_digital.py`](tests/unit/pricing/test_fx_digital.py), [`test_inflation_pricing.py`](tests/unit/pricing/test_inflation_pricing.py), [`test_pricing_result.py`](tests/unit/pricing/test_pricing_result.py)).
+  - `cva/`: XVA calculations, chunked evaluation, and CIR calibration ([`test_cva_engine.py`](tests/unit/cva/test_cva_engine.py)).
+  - `portfolio/`: Trades, netting sets, CSA collateral, and exposure ([`test_portfolio.py`](tests/unit/portfolio/test_portfolio.py)).
+  - `greeks/`: AD arithmetic, chain rules, and per-model seed dispatch ([`test_greeks.py`](tests/unit/greeks/test_greeks.py)).
+  - `qmc/`: Sequence uniformity, scrambling, and caching ([`test_qmc.py`](tests/unit/qmc/test_qmc.py)).
+  - Core subsystems: Backend hardware abstraction ([`test_backend.py`](tests/unit/test_backend.py)), JIT kernels ([`test_jit.py`](tests/unit/test_jit.py)), and utilities ([`test_utils.py`](tests/unit/utils/test_utils.py)).
+- **Integration Tests (`tests/integration/`)**:
+  - [`test_cross_model_simulation.py`](tests/integration/test_cross_model_simulation.py): Multi-model joint simulation across IR, FX, and Inflation.
+  - [`test_portfolio_cva_pipeline.py`](tests/integration/test_portfolio_cva_pipeline.py): End-to-end uncollateralized CVA pipeline.
+  - [`test_portfolio_xva_pipeline.py`](tests/integration/test_portfolio_xva_pipeline.py): End-to-end CSA collateralized multi-asset XVA ledger.
+- **Benchmarks (`tests/benchmarks/`)**:
+  - [`test_analytical_vs_mc.py`](tests/benchmarks/test_analytical_vs_mc.py): Statistical convergence of Monte Carlo pricers toward analytical benchmarks across growing path counts.
+  - [`test_greeks_autodiff.py`](tests/benchmarks/test_greeks_autodiff.py): Exact equivalence between forward-mode AD and analytical Black-76 formulas, plus convergence to central finite differences.
+  - [`test_path_convergence.py`](tests/benchmarks/test_path_convergence.py): Convergence rates of PRNG vs QMC Sobol sequences.
 
 ---
 
@@ -113,6 +327,8 @@ All pricing functions and model path simulators accept `random_type`, `seed`, an
 ### 1. Interest Rate Models
 
 #### Linear Gauss-Markov (LGM) Model
+> Implemented in [`LGMModel`](src/xvasim/models/ir/lgm.py#L57) and [`lgm_simulate_paths_kernel`](src/xvasim/jit.py#L211).
+
 The LGM state variable $x(t)$ evolves as a zero-mean Gaussian diffusion:
 
 $$dx(t) = -\kappa\,x(t)\,dt + \sigma(t)\,dW(t), \quad x(0) = 0$$
@@ -125,6 +341,8 @@ where:
 $$H(t) = \frac{1 - e^{-\kappa t}}{\kappa}, \quad \zeta(t) = \int_0^t \sigma(s)^2 e^{-2\kappa(t-s)} ds$$
 
 #### Hull-White 1-Factor (HW1F) Model
+> Implemented in [`HullWhite1FModel`](src/xvasim/models/ir/hull_white.py#L53) and [`hull_white_simulate_paths_kernel`](src/xvasim/jit.py#L284).
+
 Exact term-structure fitting Gaussian short-rate model under the risk-neutral measure $\mathbb{Q}$:
 
 $$dr(t) = (\theta(t) - a r(t))\,dt + \sigma\,dW(t)$$
@@ -134,11 +352,15 @@ where $\theta(t) = \frac{\partial f(0,t)}{\partial t} + a f(0,t) + \frac{\sigma^
 $$P(t, T) = A(t, T)\exp(-B(t, T) r(t)), \quad B(t, T) = \frac{1 - e^{-a(T-t)}}{a}$$
 
 #### Vasicek Short-Rate Model
+> Implemented in [`VasicekModel`](src/xvasim/models/ir/vasicek.py#L49) and [`vasicek_simulate_paths_kernel`](src/xvasim/jit.py#L247).
+
 Mean-reverting Ornstein-Uhlenbeck short-rate process:
 
 $$dr(t) = \kappa(\theta - r(t))\,dt + \sigma\,dW(t)$$
 
 #### Cox-Ingersoll-Ross (CIR) Interest Rate Model
+> Implemented in [`CIRInterestRateModel`](src/xvasim/models/ir/cir.py#L51) and [`cir_simulate_paths_kernel`](src/xvasim/jit.py#L169).
+
 Mean-reverting square-root diffusion guaranteeing non-negative interest rates when the Feller condition $2\kappa\theta \ge \sigma^2$ holds:
 
 $$dr(t) = \kappa(\theta - r(t))\,dt + \sigma\sqrt{r(t)}\,dW(t)$$
@@ -148,6 +370,8 @@ $$dr(t) = \kappa(\theta - r(t))\,dt + \sigma\sqrt{r(t)}\,dW(t)$$
 ### 2. Foreign Exchange (FX) Models
 
 #### Garman-Kohlhagen (Black-Scholes FX) Model
+> Implemented in [`GarmanKohlhagenFXModel`](src/xvasim/models/fx/garman_kohlhagen.py#L54) and [`closed_form_option_price`](src/xvasim/models/fx/garman_kohlhagen.py#L168).
+
 Under the domestic risk-neutral measure $\mathbb{Q}_d$, the spot exchange rate $S(t)$ (domestic currency per unit foreign currency) evolves as:
 
 $$\frac{dS(t)}{S(t)} = (r_d(t) - r_f(t))\,dt + \sigma_{\text{fx}}\,dW(t)$$
@@ -159,16 +383,38 @@ $$C = P_d(0, T) \left[ F\,N(d_1) - K\,N(d_2) \right], \quad P = P_d(0, T) \left[
 where $F = S_0 \frac{P_f(0, T)}{P_d(0, T)}$ and $d_1 = \frac{\ln(F/K) + \frac{1}{2}\sigma_{\text{fx}}^2 T}{\sigma_{\text{fx}}\sqrt{T}}, \; d_2 = d_1 - \sigma_{\text{fx}}\sqrt{T}$.
 
 #### Heston Stochastic Volatility FX Model
+> Implemented in [`HestonFXModel`](src/xvasim/models/fx/heston.py#L60) and [`heston_simulate_paths_kernel`](src/xvasim/jit.py#L324).
+
 Captures volatility smile and skew by modeling instantaneous FX variance $v(t)$ as a CIR process:
 
 $$\frac{dS(t)}{S(t)} = (r_d(t) - r_f(t))\,dt + \sqrt{v(t)}\,dW_S(t)$$
 
 $$dv(t) = \kappa_v (\theta_v - v(t))\,dt + \sigma_v \sqrt{v(t)}\,dW_v(t)$$
 
-with instantaneous Brownian motion correlation:
-$$d\langle W_S, W_v \rangle_t = \rho_{S, v}\,dt$$
+with instantaneous Brownian motion correlation $d\langle W_S, W_v \rangle_t = \rho_{S, v}\,dt$.
+
+##### FX Volatility Smile & Risk Reversal / Butterfly Calibration
+> Implemented in [`convert_rr_bf_to_strikes_and_vols`](src/xvasim/models/fx/heston.py#L799), [`malz_delta_smile`](src/xvasim/models/fx/heston.py#L999), [`HestonFXModel.calibrate_to_rr_bf`](src/xvasim/models/fx/heston.py#L213), and [`calibrate_fx_model_to_rr_bf`](src/xvasim/pricing_engine.py#L552).
+
+In FX options markets, volatility surfaces are standardly quoted using ATM volatility $\sigma_{\text{ATM}}$, 25-delta (and optional 10-delta) Risk Reversals $\text{RR}_{\Delta}$, and Butterflies $\text{BF}_{\Delta}$:
+
+$$\sigma_{\text{call}}(\Delta) = \sigma_{\text{ATM}} + \text{BF}_{\Delta} + \frac{1}{2}\text{RR}_{\Delta}, \qquad \sigma_{\text{put}}(\Delta) = \sigma_{\text{ATM}} + \text{BF}_{\Delta} - \frac{1}{2}\text{RR}_{\Delta}$$
+
+Option strikes are mapped from Black-Scholes forward-delta ($d_1 = \Phi^{-1}(\Delta)$) or spot-delta ($d_1 = \Phi^{-1}(\Delta / P_f)$) conventions:
+
+$$K_{\text{call}} = F \exp\left( -d_1 \sigma_C \sqrt{T} + \frac{1}{2}\sigma_C^2 T \right), \qquad K_{\text{put}} = F \exp\left( d_1 \sigma_P \sqrt{T} + \frac{1}{2}\sigma_P^2 T \right)$$
+
+The continuous volatility smile is parameterized via the Malz (1997) formula for call delta $\Delta \in (0, 1)$:
+
+$$\sigma(\Delta) = \sigma_{\text{ATM}} - 2 \cdot \text{RR}_{25} \cdot (\Delta - 0.5) + 16 \cdot \text{BF}_{25} \cdot (\Delta - 0.5)^2$$
+
+Heston parameters $(v_0, \kappa, \theta, \sigma_v, \rho)$ are calibrated to minimize the Vega-normalized pricing error across all quotes:
+
+$$\min_{\boldsymbol{\theta}} \sum_{i} \left( \frac{P_{\text{Heston}}(K_i, T_i; \boldsymbol{\theta}) - P_{\text{market}}(K_i, T_i)}{\mathcal{V}_i} \right)^2 \approx \sum_{i} \left( \sigma_{\text{Heston}}(K_i, T_i) - \sigma_{\text{market}}(K_i, T_i) \right)^2$$
 
 #### Two-Currency Multi-Factor FX Model
+> Implemented in [`TwoCurrencyFXModel`](src/xvasim/models/fx/two_currency.py#L49).
+
 Couples stochastic domestic interest rates $r_d(t)$, foreign interest rates $r_f(t)$ under the domestic pricing measure with a quanto drift adjustment, and the spot FX rate $S(t)$ with a $3 \times 3$ correlation structure:
 
 $$\begin{pmatrix} dW_d(t) \\ dW_f(t) \\ dW_S(t) \end{pmatrix} \sim \mathcal{N}\left(\mathbf{0}, \begin{pmatrix} 1 & \rho_{d, f} & \rho_{d, S} \\ \rho_{d, f} & 1 & \rho_{f, S} \\ \rho_{d, S} & \rho_{f, S} & 1 \end{pmatrix} dt \right)$$
@@ -181,6 +427,8 @@ $$dr_f(t) = \left( \theta_f(t) - a_f r_f(t) - \rho_{f, S} \sigma_f(t) \sigma_{\t
 ### 3. Counterparty Credit & Hazard Rate Models
 
 #### Cox-Ingersoll-Ross (CIR) Hazard Rate Model
+> Implemented in [`CIRHazardRateModel`](src/xvasim/models/credit/cir.py#L57) and [`credit_survival_probability_kernel`](src/xvasim/jit.py#L78).
+
 The stochastic default intensity (hazard rate) $\lambda(t)$ is modeled as:
 
 $$d\lambda(t) = \kappa(\theta - \lambda(t))\,dt + \sigma\sqrt{\lambda(t)}\,dW(t)$$
@@ -193,25 +441,19 @@ where:
 $$\gamma = \sqrt{\kappa^2 + 2\sigma^2}, \quad B(t) = \frac{2(e^{\gamma t} - 1)}{(\gamma + \kappa)(e^{\gamma t} - 1) + 2\gamma}, \quad A(t) = \left[ \frac{2\gamma e^{(\kappa + \gamma)t/2}}{(\gamma + \kappa)(e^{\gamma t} - 1) + 2\gamma} \right]^{\frac{2\kappa\theta}{\sigma^2}}$$
 
 #### Path-Wise Credit Valuation Adjustment (CVA)
+> Implemented in [`compute_cva`](src/xvasim/cva_engine.py#L186).
+
 $$\text{CVA} = \text{LGD} \times \frac{1}{N_{\text{paths}}} \sum_{i=1}^{N_{\text{paths}}} \sum_{j=1}^{N_{\text{dates}}} \text{Exposure}_{i,j} \times \Delta \text{PD}_{i,j} \times D_{i,j}$$
 
 #### Full XVA Suite (DVA / FVA / KVA / MVA / COLVA)
+> Implemented in [`compute_total_xva`](src/xvasim/cva_engine.py#L759).
 
-XvaSim's `xvasim.cva_engine` extends CVA to a complete adjustment ledger. All functions
-take simulated exposure, discount factors, and time steps directly and support the same
-chunked / `numexpr` accumulation as `compute_cva`:
-
-- **DVA** — own-bank debit valuation adjustment on the negative exposure: `compute_dva(exposure, own_marginal_pd, discount_factor, loss_given_default)`.
-- **FVA** — funding valuation adjustment, decomposed into its two symmetric
-  legs: `compute_fva(exposure, time_steps_yrs, discount_factor, funding_spread_borrow_ann, funding_spread_deposit_ann)`
-  returns `{"fca", "fba", "fva"}` where **FCA** prices the funding cost of cash
-  outflows (positive exposure / EE) at the borrowing spread and **FBA** prices
-  the funding *benefit* of cash inflows (negative exposure / ENE) at the
-  deposit spread.
-- **KVA** — capital valuation adjustment: `compute_kva(exposure, time_steps_yrs, discount_factor, capital_charge_ann, regulatory_lgd)` places the regulatory capital charge on EPE.
-- **MVA** — initial-margin valuation adjustment: `compute_mva(exposure, time_steps_yrs, discount_factor, funding_spread_borrow_ann, im_scaling, im_percentile)` prices the funding of posted initial margin $\text{IM} = \alpha \times \text{PFE}(p)$.
-- **COLVA** — collateral valuation adjustment: `compute_colva(collateral_balance, time_steps_yrs, discount_factor, funding_spread_ann, collateral_rate_ann)` prices the funding cost/benefit of the CSA collateral balance, returning `{"colva", "colva_funding", "colva_remuneration"}`.
-- **`compute_total_xva`** — single-pass aggregator returning `{"cva", "dva", "fca", "fba", "fva", "kva", "mva", "colva", "colva_funding", "colva_remuneration", "total_xva"}` with $\text{Total} = \text{CVA} - \text{DVA} + \text{FVA} + \text{KVA} + \text{MVA} + \text{COLVA}$. Supply `collateral_balance` (and optionally `collateral_rate_ann`) to include COLVA.
+- **DVA**: Own-bank debit valuation adjustment on negative exposure ([`compute_dva`](src/xvasim/cva_engine.py#L328)).
+- **FVA**: Funding valuation adjustment decomposed into its two symmetric legs ([`compute_fva`](src/xvasim/cva_engine.py#L409)): **FCA** prices the funding cost of cash outflows (positive exposure / EE) at the borrowing spread; **FBA** prices the funding *benefit* of cash inflows (negative exposure / ENE) at the deposit spread.
+- **KVA**: Capital valuation adjustment ([`compute_kva`](src/xvasim/cva_engine.py#L504)) placing the regulatory capital charge on EPE.
+- **MVA**: Initial-margin valuation adjustment ([`compute_mva`](src/xvasim/cva_engine.py#L578)) pricing the funding of posted initial margin $\text{IM} = \alpha \times \text{PFE}(p)$.
+- **COLVA**: Collateral valuation adjustment ([`compute_colva`](src/xvasim/cva_engine.py#L661)) pricing the funding cost/benefit of the CSA collateral balance, returning `{"colva", "colva_funding", "colva_remuneration"}`. Supports rehypothecation via the collateral reinvestment rate.
+- **`compute_total_xva`**: Single-pass aggregator returning $\text{Total} = \text{CVA} - \text{DVA} + \text{FVA} + \text{KVA} + \text{MVA} + \text{COLVA}$, with collateral-balance and reinvestment-rate inputs for the COLVA leg.
 
 All five computations share a common time-discretised form:
 
@@ -222,6 +464,8 @@ $$\text{XVA} = \frac{1}{N_{\text{paths}}} \sum_{i} \sum_{j} \text{RiskExposure}(
 ### 4. Inflation Models
 
 #### Jarrow-Yildirim (JY) Two-Economy Inflation Model
+> Implemented in [`JarrowYildirimModel`](src/xvasim/models/inflation/jarrow_yildirim.py#L102).
+
 Under the nominal risk-neutral measure $\mathbb{Q}_n$, the nominal rate $r_n(t)$, real rate $r_r(t)$, and CPI index $I(t)$ evolve as a correlated 3-factor system:
 
 $$dr_n(t) = (\theta_n(t) - a_n r_n(t))\,dt + \sigma_n\,dW_n(t)$$
@@ -233,6 +477,8 @@ $$\frac{dI(t)}{I(t)} = (r_n(t) - r_r(t))\,dt + \sigma_I\,dW_I(t)$$
 with cross-correlations $\rho_{n, r}$, $\rho_{n, I}$, and $\rho_{r, I}$.
 
 #### Black CPI Forward Log-Normal Model
+> Implemented in [`BlackInflationModel`](src/xvasim/models/inflation/black_inflation.py#L50).
+
 Under the $T$-forward nominal measure $\mathbb{Q}_n^T$, the forward CPI index $F_I(t, T) = I(t)\frac{P_r(t, T)}{P_n(t, T)}$ is a martingale:
 
 $$\frac{dF_I(t, T)}{F_I(t, T)} = \sigma_I\,dW_I^T(t)$$
@@ -242,30 +488,49 @@ $$S_0(T) = \left( \frac{P_r(0, T)}{P_n(0, T)} \right)^{1/T} - 1$$
 
 ---
 
-## 🚀 High-Performance Acceleration & Hardware Backends
+### 5. Swaption & Bermudan Pricing
 
-`XvaSim` is engineered for ultra-low latency and scalable enterprise risk workloads through 5 core performance optimizations:
+All swaption benchmarks are exact under the Linear Gauss-Markov model and share one probabilistic toolkit: the joint Gaussian law of the state $x(t)$ and the path integral $I(t)=\int_0^t e^{-\kappa s}x(s)\,ds$ driving the discount factor.
 
-1. **JIT Compilation (`xvasim.jit`)**:
-   - Native Numba `@njit(fastmath=True, nogil=True)` compiled kernels for simulation stepping loops: `cir_simulate_paths_kernel`, `lgm_simulate_paths_kernel`, `vasicek_simulate_paths_kernel`, `hull_white_simulate_paths_kernel`, `heston_simulate_paths_kernel`, and `discount_path_kernel`.
-   - Transparent fallback when Numba is not installed or when `NUMBA_DISABLE_JIT=1` is set.
-2. **Hardware Acceleration (GPU) & Tensor Backend (`xvasim.backend`)**:
-   - Unified `TensorBackend` abstract interface supporting **NumPy** (CPU default), **PyTorch** (CPU/CUDA/MPS), **CuPy** (CUDA GPU), and **JAX** (XLA CPU/GPU/TPU).
-   - Dynamic backend selection and context scoping via `get_backend()`, `set_backend()`, and `use_backend()`.
-3. **Memory Efficiency & Chunked XVA Aggregation (`xvasim.cva_engine`)**:
-   - `compute_cva(..., chunk_size=..., use_numexpr=True)` evaluates path-wise CVA in memory-friendly chunks using `numexpr` C-level multi-threaded vector evaluation.
-   - `compute_cva_chunked` processes streams/generators of exposure blocks for massive portfolio risk runs exceeding system RAM.
-   - `compute_dva`, `compute_fva`, `compute_kva`, `compute_mva`, and `compute_total_xva` reuse the same chunked/numexpr accumulation for the full XVA ledger.
-4. **Fast CIR Credit Calibration**:
-   - Purely numeric, Numba-compiled objective functions (`cir_calibration_objective_kernel` and `cir_survival_probability_kernel`) evaluated directly over 1D contiguous arrays without repetitive dataclass object allocation in L-BFGS-B iterations.
-5. **QMC Sequence Caching & Stateful Generation (`xvasim.qmc`)**:
-   - Thread-safe `QMCSequenceCache` with LRU eviction and hit/miss tracking.
-   - `QMCSequenceGenerator` maintaining sequential generator state across simulation blocks for fast bump-and-reval sensitivities.
-   - `cached_normal_draws` and `use_cache=True` parameter on `generate_normal_draws` and `generate_brownian_increments`.
-6. **Automatic-Differentiation Greeks (`xvasim.greeks`)**:
-   - Dependency-free NumPy forward-mode AD engine: `Dual` (first-order) and `Dual2` (second-order) with arithmetic and `exp`/`log`/`sqrt`/`erf`/`norm_cdf`/`relu` chain rules.
-   - `compute_greeks(trade, fx_model, ...)` returns a `GreeksResult` with delta, gamma, vega, and rho_domestic/rho_foreign for FX forwards/options.
-   - `autodiff`/`closed_form` evaluate closed-form models analytically; `monte_carlo` applies pathwise AD on frozen QMC draws and reports `std_error`; both match Black-76 analytics exactly and converge to finite differences.
+#### Discount-Factor Decomposition
+> Implemented in [`_lgm_state_moments`](src/xvasim/pricing_engine.py#L2594) and [`_lgm_joint_moments`](src/xvasim/pricing_engine.py#L2763).
+
+Under LGM the numeraire ratio is:
+
+$$D(0,t) = P(0,t)\,\exp\!\left(-I(t) - \tfrac{1}{2}\psi_2(t)\right), \qquad I(t) = \int_0^t e^{-\kappa s} x(s)\,ds$$
+
+and $x(t) \sim \mathcal{N}(0, \zeta(t))$ with $\zeta(t) = \int_0^t \sigma(s)^2 e^{-2\kappa(t-s)}ds$. The pair $(x(t), I(t))$ is bivariate Gaussian with:
+
+$$\operatorname{Var}[I] = \iint_0^t e^{-2\kappa\max(u,v)}\zeta(\min(u,v))\,du\,dv, \qquad \operatorname{Cov}[I, x(t)] = e^{-\kappa t}\int_0^t \zeta(s)\,ds, \qquad \psi_2(t) = \int_0^t e^{-2\kappa s}\zeta(s)\,ds$$
+
+Conditioning on the Markovian state gives the exact 1D discount expectation:
+
+$$\mathbb{E}^{\mathbb{Q}}\!\left[D(0,t)\,\middle|\,x(t)=x\right] = P(0,t)\,\exp\!\left(-\text{slope}\,x + \tfrac{1}{2}\text{cond} - \tfrac{1}{2}\psi_2\right)$$
+
+where $\text{slope} = \frac{\operatorname{Cov}[I,x]}{\operatorname{Var}[x]}$ and $\text{cond} = \operatorname{Var}[I] - \text{slope}^2\operatorname{Var}[x]$.
+
+#### European Swaption (`benchmark_price_swaption`)
+> Implemented in [`benchmark_price_swaption`](src/xvasim/pricing_engine.py#L2398) and [`_lgm_swaption_benchmark`](src/xvasim/pricing_engine.py#L2636).
+
+For expiry $T_0$, payment dates $T_1<\dots<T_n$ and fixed rate $K$, the swap value in state $x = x(T_0)$ is $V(T_0,x) = (1 - P(T_0,T_n)(x)) - K\,A(T_0,x)$ with $A(T_0,x) = \sum_{i=1}^{n}\tau_i\,P(T_0,T_i)(x)$. The price is the exact conditional expectation:
+
+$$\text{PV} = N\,P(0,T_0)\int_{-\infty}^{\infty}\varphi_{\zeta(T_0)}(x)\,e^{-\text{slope}\,x + \frac{1}{2}\text{cond} - \frac{1}{2}\psi_2}\,\bigl(\pm V(T_0,x)\bigr)^{+}\,dx$$
+
+The integrand has a single kink where $V(T_0,x)=0$ (the exercise boundary extracted via [`_first_sign_change`](src/xvasim/pricing_engine.py#L3435)). The domain is split at that boundary and each smooth piece is integrated with 90-node Gauss-Legendre panels.
+
+#### Bermudan Swaption (`benchmark_price_bermudan_swaption`)
+> Implemented in [`benchmark_price_bermudan_swaption`](src/xvasim/pricing_engine.py#L3783) and [`_lgm_bermudan_benchmark`](src/xvasim/pricing_engine.py#L3453).
+
+For co-terminal exercise dates $T_1<\dots<T_N$, backward induction propagates:
+
+$$G_i(x) = \max\Bigl(\text{exercise}_i(x),\; P(T_i,T_{i+1})(x)\,\mathbb{E}^{T_{i+1}}\!\bigl[G_{i+1}(x(T_{i+1}))\,\big|\,x(T_i)=x\bigr]\Bigr), \qquad G_N(x) = \max\bigl(\text{exercise}_N(x), 0\bigr)$$
+
+Under the rolling $T_{i+1}$-forward measure, the state transition is Gaussian with exact drift computed via [`_lgm_forward_measure_drift`](src/xvasim/pricing_engine.py#L3399). Each continuation expectation is evaluated with 80-node Gauss-Hermite quadrature, with the value function represented as a cubic spline on a $\pm 14\sigma$ state grid. The optimal exercise boundary is reported per date as `exercise_boundary_state`.
+
+#### Model-Agnostic LSM Pricer (`price_bermudan_swaption`)
+> Implemented in [`price_bermudan_swaption`](src/xvasim/pricing_engine.py#L3847) and [`_bermudan_lsm_price`](src/xvasim/pricing_engine.py#L3692).
+
+Dependent only on the model's `simulate_paths`, `discount_path`, and `zero_coupon_bond` interfaces, this pricer works with any registered interest-rate model. Continuation values are regressed on the basis $[1, s, s^2, x, x^2]$ ([`_lsm_design`](src/xvasim/pricing_engine.py#L3594)) with scale-only column standardization preserving the intercept. Policies are cross-fitted on path halves ([`_lsm_fit_policy`](src/xvasim/pricing_engine.py#L3603) and [`_lsm_value_policy`](src/xvasim/pricing_engine.py#L3647)) to remove in-sample look-ahead bias, producing an unbiased lower bound with standard error. Passing `n_paths=None` returns the exact LGM benchmark directly.
 
 ---
 
@@ -298,7 +563,7 @@ graph TD
         QMCBench["Benchmarking (compare_t0_npv_fitting)"]
     end
 
-    subgraph Modular Models ["Modular Stochastic Models (xvasim.models)"]
+    subgraph ModularModels ["Modular Stochastic Models (xvasim.models)"]
         Registry[ModelRegistry & Dynamic Factories <br> create_ir_model, create_fx_model, create_credit_model, create_inflation_model]
         IR[InterestRateModel ABC]
         FX[FXModel ABC]
@@ -320,32 +585,47 @@ graph TD
         Inf --> BlackInf[BlackInflationModel]
     end
 
-    subgraph Pricing Engines ["Pricing & Valuation Engines (xvasim)"]
-        MCPricers["Primary Monte Carlo Pricers <br> price_interest_rate_swap, price_forward_rate_agreement, price_swaption, price_cap_floor, price_stir_future, price_credit_default_swap <br> price_cross_currency_swap <br> price_foreign_exchange_forward, price_foreign_exchange_option, price_digital_option <br> price_zero_coupon_inflation_swap, price_year_on_year_inflation_swap, price_consumer_price_index_option"]
-        Benchmarks["Analytical Benchmarks <br> benchmark_price_interest_rate_swap, benchmark_price_forward_rate_agreement, benchmark_price_swaption, benchmark_price_cap_floor, benchmark_price_stir_future, benchmark_price_credit_default_swap <br> benchmark_price_cross_currency_swap <br> benchmark_price_foreign_exchange_forward, benchmark_price_foreign_exchange_option, benchmark_price_digital_option <br> benchmark_price_zero_coupon_inflation_swap, benchmark_price_year_on_year_inflation_swap, benchmark_price_consumer_price_index_option"]
-        CVAEngine["CVA Engine (Chunked & Numexpr) <br> compute_cva, compute_cva_chunked, compute_marginal_pd <br> compute_total_xva (CVA/DVA/FVA/KVA/MVA/COLVA)"]
+    subgraph PricingEngines ["Pricing & Valuation Engines (xvasim.pricing_engine)"]
+        MCPricers["Primary Monte Carlo Pricers <br> price_interest_rate_swap, price_forward_rate_agreement, price_swaption, price_bermudan_swaption, price_cap_floor, price_stir_future, price_credit_default_swap <br> price_cross_currency_swap <br> price_foreign_exchange_forward, price_foreign_exchange_option, price_digital_option <br> price_zero_coupon_inflation_swap, price_year_on_year_inflation_swap, price_consumer_price_index_option"]
+        Benchmarks["Analytical Benchmarks <br> benchmark_price_interest_rate_swap, benchmark_price_forward_rate_agreement, benchmark_price_swaption, benchmark_price_bermudan_swaption, benchmark_price_cap_floor, benchmark_price_stir_future, benchmark_price_credit_default_swap <br> benchmark_price_cross_currency_swap <br> benchmark_price_foreign_exchange_forward, benchmark_price_foreign_exchange_option, benchmark_price_digital_option <br> benchmark_price_zero_coupon_inflation_swap, benchmark_price_year_on_year_inflation_swap, benchmark_price_consumer_price_index_option"]
     end
 
-    subgraph Portfolio Layer ["Portfolio & Exposure Layer (xvasim.portfolio)"]
+    subgraph GreeksEngine ["Forward-Mode Autodiff Greeks (xvasim.greeks)"]
+        DualNumbers["Dual & Dual2 Numbers (gradient & Hessian)"]
+        GreeksCalc["compute_greeks (autodiff & pathwise monte_carlo)"]
+        DualNumbers --> GreeksCalc
+    end
+
+    subgraph PortfolioLayer ["Portfolio & Exposure Layer (xvasim.portfolio)"]
         Trades["Trade protocol <br> FXForwardTrade, FXEuropeanOptionTrade"]
         Sim["MarketSimulation <br> simulate_market"]
+        CSABox["CSA Collateral <br> compute_collateral_balance"]
         PortfolioSet["Portfolio (netting set) <br> compute_portfolio_exposure"]
         XVALedger["compute_portfolio_xva <br> full XVA ledger + exposure profile"]
         Trades --> PortfolioSet
         Sim --> PortfolioSet
+        CSABox --> PortfolioSet
         PortfolioSet --> XVALedger
     end
 
-    HardwareBackend --> Modular Models
+    subgraph CVAEngine ["CVA & Valuation Adjustments (xvasim.cva_engine)"]
+        CVALedger["compute_total_xva <br> CVA, DVA, FVA (FCA/FBA), KVA, MVA, COLVA"]
+        CVAChunked["Chunked Evaluation <br> compute_cva, compute_cva_chunked"]
+        Profiles["Exposure Profiling <br> compute_exposure_profile"]
+    end
+
+    HardwareBackend --> ModularModels
     HardwareBackend --> MCPricers
-    JITEngine --> Modular Models
+    JITEngine --> ModularModels
     JITEngine --> CVAEngine
-    QMCEngine --> Modular Models
+    QMCEngine --> ModularModels
     QMCEngine --> MCPricers
-    Modular Models --> MCPricers
-    Modular Models --> Benchmarks
-    Modular Models --> CVAEngine
-    Modular Models --> Sim
+    ModularModels --> MCPricers
+    ModularModels --> Benchmarks
+    ModularModels --> CVAEngine
+    ModularModels --> Sim
+    ModularModels --> GreeksCalc
+    Trades --> GreeksCalc
     PortfolioSet --> CVAEngine
     XVALedger --> CVAEngine
 ```
@@ -357,7 +637,7 @@ graph TD
 ```
 XvaSim/
 ├── pyproject.toml              # Build & dependency config (Hatchling, uv, ruff, pyrefly, pytest, coverage)
-├── README.md                   # Human & LLM documentation
+├── README.md                   # Authoritative user & developer documentation (this file)
 ├── AGENTS.md                   # Authoritative agentic rules, architecture & standards
 ├── docs/                       # Living project documentation
 │   ├── PROJECT_TRACKER.md      # Project status, milestones, workstreams, backlog
@@ -370,7 +650,7 @@ XvaSim/
 │       ├── greeks.py           # Forward-mode autodiff Greeks engine (Dual/Dual2, compute_greeks)
 │       ├── jit.py              # Numba JIT simulation kernels & numerical routines
 │       ├── portfolio.py        # Trades, CSA collateral, MarketSimulation, Portfolio netting sets & portfolio XVA
-│       ├── pricing_engine.py   # MC & analytical pricing for IR, FX & inflation derivatives
+│       ├── pricing_engine.py   # MC & analytical pricing for IR (incl. swaptions/Bermudan), FX & inflation derivatives
 │       ├── qmc.py              # QMC sequences, sequence caching & variance reduction
 │       ├── utils.py            # Date conversion (dates_to_years)
 │       └── models/             # Modular stochastic models framework
@@ -391,7 +671,7 @@ XvaSim/
     │   ├── greeks/             # Autodiff Greeks engine tests (AD rules, per-model dispatch, error paths)
     │   ├── models/             # Model-specific tests (IR, FX, Credit, Inflation, base, registry)
     │   ├── portfolio/          # Portfolio / netting-set exposure & XVA ledger tests
-    │   ├── pricing/            # Pricing engine tests (IRS, XCCY, FX, Inflation, internals)
+    │   ├── pricing/            # Pricing engine tests (IRS, XCCY, swaptions & Bermudan, FX, Inflation, internals)
     │   ├── qmc/                # Quasi-Monte Carlo variate & convergence tests
     │   ├── test_backend.py     # Hardware acceleration & tensor backend tests
     │   ├── test_jit.py         # Compiled numerical kernels tests
@@ -791,11 +1071,69 @@ fx_model = TwoCurrencyFXModel.from_ir_models(
 )
 ```
 
-### 10. Portfolio & Netting-Set XVA (FX)
+### 10. FX Option Smile & Risk Reversal / Butterfly Calibration (Heston FX)
 
 ```python
 import numpy as np
 from xvasim import (
+    HestonFXModel,
+    calibrate_fx_model_to_rr_bf,
+    convert_rr_bf_to_strikes_and_vols,
+    malz_delta_smile,
+)
+
+# 1. Market quotes: ATM volatility, 25-delta Risk Reversal & Butterfly (1y EUR/USD)
+spot_fx = 1.10
+maturity_yrs = 1.0
+atm_vol_ann = 0.10
+rr_25_ann = -0.015  # 25D Call vol - 25D Put vol (downward skew)
+bf_25_ann = 0.003   # 25D Strangle vol - ATM vol (smile convexity)
+
+# 2. Convert market quotes to strikes, vols, and Black-Scholes benchmark prices
+smile_data = convert_rr_bf_to_strikes_and_vols(
+    spot_fx=spot_fx,
+    maturity_yrs=maturity_yrs,
+    atm_vol_ann=atm_vol_ann,
+    rr_25_ann=rr_25_ann,
+    bf_25_ann=bf_25_ann,
+    domestic_rate_ann=0.02,
+    foreign_rate_ann=0.01,
+    delta_type="forward",
+    atm_convention="atm_forward",
+)
+print("Strikes (25P, ATM, 25C):", np.round(smile_data["strikes"], 4))
+print("Vols (25P, ATM, 25C):", np.round(smile_data["vols"], 4))
+
+# 3. Continuous Malz (1997) smile evaluation across deltas
+deltas = np.array([0.10, 0.25, 0.50, 0.75, 0.90])
+interpolated_vols = malz_delta_smile(deltas, atm_vol_ann, rr_25_ann, bf_25_ann)
+print("Malz Smile Vols:", np.round(interpolated_vols, 4))
+
+# 4. Calibrate Heston stochastic volatility model parameters
+calibrated_params = calibrate_fx_model_to_rr_bf(
+    spot_fx=spot_fx,
+    maturity_yrs=maturity_yrs,
+    atm_vol_ann=atm_vol_ann,
+    rr_25_ann=rr_25_ann,
+    bf_25_ann=bf_25_ann,
+    domestic_rate_ann=0.02,
+    foreign_rate_ann=0.01,
+    fixed_kappa=2.5,
+    model_type="heston",
+)
+calibrated_heston = HestonFXModel(calibrated_params)
+print(f"Calibrated Heston: v0={calibrated_heston.v_0:.5f}, "
+      f"theta={calibrated_heston.theta_ann:.5f}, "
+      f"sigma_v={calibrated_heston.sigma_v_ann:.5f}, "
+      f"rho={calibrated_heston.rho:.5f}")
+```
+
+### 11. Portfolio & Netting-Set XVA (FX)
+
+```python
+import numpy as np
+from xvasim import (
+    CSA,
     FXEuropeanOptionTrade,
     FXForwardTrade,
     GarmanKohlhagenFXModel,
@@ -850,8 +1188,6 @@ print({k: round(v, 2) for k, v in ledger.items()
        if k in ("cva", "dva", "fva", "kva", "mva", "total_xva")})
 
 # 5. Optional CSA collateral: credit exposure is reduced and COLVA is added
-from xvasim import CSA
-
 secured = Portfolio(
     portfolio_id="fx_book_secured",
     trades=portfolio.trades,
@@ -873,90 +1209,10 @@ secured_ledger = compute_portfolio_xva(
 )
 print({k: round(v, 2) for k, v in secured_ledger.items()
        if k in ("cva", "colva", "colva_funding", "colva_remuneration")})
-# collateralized exposure (credit exposure net of collateral) is also returned:
 print(secured_ledger["collateralized_exposure"].shape)  # (n_paths, n_dates)
 ```
 
-### 11. Automatic-Differentiation Greeks (`compute_greeks`)
-
-`XvaSim` ships a **first-class Greeks engine** (`xvasim.greeks`) that computes delta, gamma, vega, and interest-rate rho for FX forwards and European FX options *without* finite-difference noise, rounding explosion, or re-simulating the market. The engine is built on a **dependency-free NumPy forward-mode automatic-differentiation (AD) layer** — no JAX, PyTorch, or TensorFlow is required at import time.
-
-```
-compute_greeks(trade, fx_model, *, method="autodiff",
-               n_paths=10_000, random_type=RandomSequenceType.SOBOL,
-               seed=42, scramble=True, rng=None) -> GreeksResult
-```
-
-`GreeksResult` is a `dict[str, Any]` subclass supporting classic dict indexing (`res["delta"]`) **and** attribute access (`res.delta`). A sensitivity a model cannot express is reported as `None` (e.g. `rho` is `None` on a Two-Currency model), and Monte Carlo mode adds a `std_error` key for the pathwise price estimator.
-
-#### How it works — forward-mode AD with `Dual` / `Dual2`
-
-The engine seeds every price input with an infinitesimal direction and threads the derivative through the exact same closed-form arithmetic the price uses:
-
-- `Dual(v, g)` — first-order dual number carrying the gradient `g` alongside the primal value `v`.
-- `Dual2(v, g, h)` — second-order dual number additionally carrying the Hessian diagonal `h` (needed for gamma).
-
-Chain rules are implemented by hand for every operation used in pricing — `+`, `-`, `*`, `/`, `**`, `exp`, `log`, `sqrt`, `erf`, `norm_cdf`, `relu`, and `mean` — so `compute_greeks` on the analytical price is **exact to machine precision**, unlike bump-and-reval or finite differences. For a full recap of forward-mode AD see the [Automatic Differentiation](https://en.wikipedia.org/wiki/Automatic_differentiation) and [Dual numbers](https://en.wikipedia.org/wiki/Dual_number) references.
-
-#### Seed mapping (which Greek needs which seed)
-
-The Greeks engine picks a clear **sensitivity seed** for each Greek. Only primes for which the value is actually present are differentiated:
-
-| Seed (parameter) | First order | Second order | Notes |
-| :--- | :--- | :--- | :--- |
-| `spot_fx` | delta | gamma | Gamma for options is the convexity of the premium; for linear swaps/forwards it is identically 0. |
-| `fx_vol_ann` | vega | — | Vega is the premium's sensitivity to implied volatility; `None` on `HestonFXModel`. |
-| `domestic_rate_ann` | rho_domestic | — | Rho w.r.t. the domestic discounting curve. |
-| `foreign_rate_ann` | rho_foreign | — | Rho w.r.t. the foreign discounting curve. |
-
-For the Garman-Kohlhagen (Black-76) call these reduce to the textbook formulas (`F = S·P_f/P_d`, `Φ` the standard normal CDF, `φ` its density):
-
-\[
-C = N·P_d\,[\,F·\Phi(d_1) - K·\Phi(d_2)\,],\quad
-d_{1,2} = \frac{\ln(F/K) \pm \tfrac12 \sigma^2 T}{\sigma\sqrt{T}},
-\]
-
-\[
-\Delta = N·P_f·\Phi(d_1),\quad
-\Gamma = N·\frac{P_f^2}{P_d}·\frac{\varphi(d_1)}{F\,\sigma\sqrt{T}},\quad
-\mathcal{V} = N·P_d·F·\varphi(d_1)\sqrt{T},
-\]
-
-\[
-\rho_d = N·T·P_d·K·\Phi(d_2),\quad
-\rho_f = -N·T·P_d·F·\Phi(d_1).
-\]
-
-The analytical Greeks are the **exact AD output** — they are not approximations — so the engine reproduces Black-76's closed forms to ~12 significant digits (see `tests/benchmarks/test_greeks_autodiff.py`).
-
-#### Methods
-
-| `method` | Description |
-| :--- | :--- |
-| `"autodiff"` (default) | Forward-mode AD through the **analytical/closed-form** price. Exact, instantaneous, and deterministic. |
-| `"closed_form"` | Alias of `"autodiff"`; the result is tagged `method="autodiff"`. |
-| `"monte_carlo"` | **Pathwise** AD on the analytical terminal-payoff formula, evaluated on frozen QMC variates from `qmc.generate_normal_draws`. Forwards run through `Dual2` (so gamma is exactly 0 on the linear payoff); options run first-order only, because the pathwise second derivative of the payoff is degenerate — option `gamma` is reported as `None` in this mode. Exposes `random_type`, `seed`, `scramble`, and `rng` and reports `std_error`.
-
-> Monte Carlo mode is supported for `GarmanKohlhagenFXModel` only (`NotImplementedError` otherwise), and its rate seeds are never dropped even in curve-discounting mode.
-
-#### Greek availability across models
-
-| Model | delta | gamma | vega | rho_domestic / rho_foreign |
-| :--- | :--- | :--- | :--- | :--- |
-| `GarmanKohlhagenFXModel` (flat rates) | ✅ | ✅ | ✅ | ✅ |
-| `GarmanKohlhagenFXModel` (with discount curves) | ✅ | ✅ | ✅ | `None` (curve-driven, no scalar-rate seed) |
-| `TwoCurrencyFXModel` | ✅ | ✅ | ✅ | `None` (curve-driven IR components) |
-| `HestonFXModel` | ✅ | ✅ | `None` (stochastic-vol variance seed not exposed) | ✅ (flat rates) / `None` (curves) |
-
-#### Error contract
-
-- Unknown `method` → `ValueError`.
-- Unsupported trade type → `TypeError`.
-- FX model without `spot_fx` → `ValueError`.
-- `HestonFXModel` European-option **closed form** is not supported → `NotImplementedError`.
-- Monte Carlo mode with a non-`GarmanKohlhagenFXModel` model → `NotImplementedError`.
-
-#### Quick example
+### 12. Automatic-Differentiation Greeks (`compute_greeks`)
 
 ```python
 from xvasim import (
@@ -981,11 +1237,13 @@ option = FXEuropeanOptionTrade(
     option_type=OptionType.CALL,
 )
 
-greeks = compute_greeks(option, model)                # analytical AD
-print(greeks.price, greeks.delta, greeks.gamma)        # 82710.7 582048.8 2147186.8
-print(greeks.vega, greeks.rho_domestic, greeks.rho_foreign)
+# 1. Analytical forward-mode automatic differentiation
+greeks = compute_greeks(option, model)
+print(f"Price: {greeks.price:,.2f}, Delta: {greeks.delta:,.2f}, Gamma: {greeks.gamma:,.2f}")
+print(f"Vega:  {greeks.vega:,.2f}, Rho Dom: {greeks.rho_domestic:,.2f}, Rho For: {greeks.rho_foreign:,.2f}")
 
-mc_greeks = compute_greeks(                               # pathwise MC on QMC draws
+# 2. Pathwise Monte Carlo automatic differentiation on QMC draws
+mc_greeks = compute_greeks(
     option,
     model,
     method="monte_carlo",
@@ -993,20 +1251,94 @@ mc_greeks = compute_greeks(                               # pathwise MC on QMC d
     random_type="sobol",
     seed=42,
 )
-print(mc_greeks.method, mc_greeks.std_error)
-print(mc_greeks.available_parameters)   # seeds a model can express (spot/vol/rates)
+print(f"MC Price: {mc_greeks.price:,.2f} ± {mc_greeks.std_error:,.2f}")
+print(f"Seeds:    {mc_greeks.available_parameters}")
 
-fwd = FXForwardTrade(trade_id="fwd-1", notional=1_000_000.0,
-                     strike_fx=1.21, maturity_yrs=1.0)
+# 3. Greeks on linear trades (FX forward)
+fwd = FXForwardTrade(trade_id="fwd-1", notional=1_000_000.0, strike_fx=1.21, maturity_yrs=1.0)
 fwd_greeks = compute_greeks(fwd, model)
-print(fwd_greeks.delta, fwd_greeks.gamma)  # 990049.8 (N*P_f), 0.0 (linear payoff)
+print(f"Fwd Delta: {fwd_greeks.delta:,.2f}, Fwd Gamma: {fwd_greeks.gamma:.1f}")
 ```
 
-The closed-form method is verified against analytical Black-76 Greeks (exact) and against shrinking-step central finite differences in `tests/benchmarks/test_greeks_autodiff.py`, and the pathwise Monte Carlo method is verified against the closed-form result within QMC error in `tests/unit/greeks/test_greeks.py`. For background on the theory, see [Greeks (finance)](https://en.wikipedia.org/wiki/Greeks_(finance)) for the sensitivity definitions, [Black model](https://en.wikipedia.org/wiki/Black_model) / [Garman–Kohlhagen model](https://en.wikipedia.org/wiki/Garman%E2%80%93Kohlhagen_model) for the option formulas, [Finite difference](https://en.wikipedia.org/wiki/Finite_difference) for the FD alternatives the engine avoids, and [Quasi-Monte Carlo method](https://en.wikipedia.org/wiki/Quasi-Monte_Carlo_method) / [Sobol sequence](https://en.wikipedia.org/wiki/Sobol_sequence) for how the pathwise draws are generated.
+### 13. Bermudan Swaption: Exact LGM Benchmark, Exercise Boundary & LSM Lower Bound
+
+```python
+import numpy as np
+from xvasim import (
+    LGMModel,
+    LGMParams,
+    benchmark_price_bermudan_swaption,
+    benchmark_price_swaption,
+    price_bermudan_swaption,
+)
+
+tenors_yrs = np.array([0.0, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0])
+lgm = LGMModel(
+    LGMParams(
+        kappa_ann=0.03,
+        sigma_grid_yrs=np.array([10.0]),
+        sigma_values_ann=np.array([0.008]),
+        discount_curve_yrs=tenors_yrs,
+        discount_factors=np.exp(-0.03 * tenors_yrs),
+    )
+)
+
+exercise_times_yrs = [1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5]
+
+# 1. Exact LGM state-space backward induction (no Monte Carlo)
+exact = benchmark_price_bermudan_swaption(
+    model=lgm,
+    exercise_times_yrs=exercise_times_yrs,
+    swap_maturity_yrs=5.0,
+    fixed_rate_ann=0.03,
+    pay_freq_yrs=0.5,
+    notional=1_000.0,
+    is_payer=True,
+)
+print(f"Exact LGM Bermudan PV:    {exact['price']:.8f}")
+print(f"Exercise Boundary States: {exact['exercise_boundary_state']}")
+
+# 2. Model-agnostic Longstaff-Schwartz Monte Carlo (cross-fitted lower bound)
+lsm = price_bermudan_swaption(
+    model=lgm,
+    exercise_times_yrs=exercise_times_yrs,
+    swap_maturity_yrs=5.0,
+    fixed_rate_ann=0.03,
+    notional=1_000.0,
+    n_paths=50_000,
+    n_steps_per_year=20,
+    random_type="sobol",
+    seed=42,
+)
+print(f"LSM Cross-Fitted PV:      {lsm['price']:.4f} ± {lsm['std_error']:.4f}")
+print(f"Exact Analytical PV:      {lsm['analytical_benchmark_price']:.8f}")
+
+# 3. Passing n_paths=None returns the exact LGM value immediately
+exact_direct = price_bermudan_swaption(
+    model=lgm,
+    exercise_times_yrs=exercise_times_yrs,
+    swap_maturity_yrs=5.0,
+    fixed_rate_ann=0.03,
+    notional=1_000.0,
+    n_paths=None,
+)
+print(f"Direct Exact PV:          {exact_direct['price']:.8f}")
+
+# 4. A single exercise date matches the European swaption exactly
+european = benchmark_price_swaption(
+    lgm, expiry_yrs=1.0, swap_tenor_yrs=2.0, fixed_rate_ann=0.03, notional=1_000.0,
+)
+single = benchmark_price_bermudan_swaption(
+    lgm, exercise_times_yrs=[1.0], swap_maturity_yrs=3.0, fixed_rate_ann=0.03, notional=1_000.0,
+)
+print(f"European: {european['price']:.10f} vs Bermudan Single: {single['price']:.10f}")
+```
 
 ---
 
 ## 🧪 Testing & Verification Commands
+
+All quality gates must pass before any contribution is merged:
 
 ```bash
 # Run full unit & benchmark test suite via Pytest

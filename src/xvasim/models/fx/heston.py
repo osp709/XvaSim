@@ -7,19 +7,31 @@ Public API
 ----------
 - :class:`HestonFXParams` — parameter container for the Heston FX model.
 - :class:`HestonFXModel` — Heston FX stochastic volatility market model class.
+- :func:`convert_rr_bf_to_strikes_and_vols` — convert RR/BF quotes to strikes & vols.
+- :func:`malz_delta_smile` — evaluate Malz (1997) continuous smile function.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import typing
 
 import numpy as np
 from scipy.integrate import quad
+from scipy.optimize import minimize
+from scipy.special import ndtr, ndtri
 
 from ...jit import heston_simulate_paths_kernel
 from ...qmc import RandomSequenceType, generate_normal_draws
 from ..base import FXModel
 from ..registry import ModelRegistry
+
+__all__ = [
+    "HestonFXModel",
+    "HestonFXParams",
+    "convert_rr_bf_to_strikes_and_vols",
+    "malz_delta_smile",
+]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -196,6 +208,290 @@ class HestonFXModel(FXModel):
     def from_params(cls, params: HestonFXParams) -> HestonFXModel:
         """Construct a HestonFXModel from a parameters object."""
         return cls(params=params)
+
+    @classmethod
+    def calibrate_to_rr_bf(
+        cls,
+        spot_fx: float,
+        maturity_yrs: float | np.ndarray | typing.Sequence[float],
+        atm_vol_ann: float | np.ndarray | typing.Sequence[float],
+        rr_25_ann: float | np.ndarray | typing.Sequence[float],
+        bf_25_ann: float | np.ndarray | typing.Sequence[float],
+        rr_10_ann: float | np.ndarray | typing.Sequence[float] | None = None,
+        bf_10_ann: float | np.ndarray | typing.Sequence[float] | None = None,
+        domestic_rate_ann: float = 0.0,
+        foreign_rate_ann: float = 0.0,
+        discount_curve_domestic_yrs: np.ndarray | None = None,
+        discount_factors_domestic: np.ndarray | None = None,
+        discount_curve_foreign_yrs: np.ndarray | None = None,
+        discount_factors_foreign: np.ndarray | None = None,
+        fixed_kappa: float | None = None,
+        initial_params: HestonFXParams | None = None,
+        delta_type: str = "forward",
+        atm_convention: str = "atm_forward",
+        max_iter: int = 100,
+    ) -> HestonFXModel:
+        """Calibrate Heston model parameters to Risk Reversal and Butterfly quotes.
+
+        Fits initial variance v_0, long-term variance theta, vol-of-vol sigma_v,
+        correlation rho, and optionally mean-reversion kappa to match market
+        implied volatilities across ATM, 25-delta, and optional 10-delta options.
+
+        Args:
+            spot_fx: Spot exchange rate S_0 (domestic per unit foreign).
+            maturity_yrs: Option maturity or array of maturities in years.
+            atm_vol_ann: ATM volatility or array of ATM volatilities (annualised).
+            rr_25_ann: 25-delta Risk Reversal quote or array of quotes.
+            bf_25_ann: 25-delta Butterfly quote or array of quotes.
+            rr_10_ann: Optional 10-delta Risk Reversal quote or array of quotes.
+            bf_10_ann: Optional 10-delta Butterfly quote or array of quotes.
+            domestic_rate_ann: Constant domestic interest rate.
+            foreign_rate_ann: Constant foreign interest rate.
+            discount_curve_domestic_yrs: Optional domestic curve pillar tenors.
+            discount_factors_domestic: Optional domestic discount factors.
+            discount_curve_foreign_yrs: Optional foreign curve pillar tenors.
+            discount_factors_foreign: Optional foreign discount factors.
+            fixed_kappa: Optional fixed mean-reversion speed. If None, kappa is
+                calibrated alongside other parameters.
+            initial_params: Optional starting parameter guess.
+            delta_type: Delta convention: 'forward' (default) or 'spot'.
+            atm_convention: ATM strike convention: 'atm_forward' (default) or 'dns'.
+            max_iter: Maximum number of L-BFGS-B optimization iterations.
+
+        Returns:
+            Calibrated :class:`HestonFXModel` instance.
+
+        Raises:
+            ValueError: If inputs are invalid or array lengths mismatch.
+            RuntimeError: If the calibration optimization fails to converge.
+        """
+        if spot_fx <= 0.0:
+            msg = f"spot_fx must be strictly positive, got {spot_fx}"
+            raise ValueError(msg)
+
+        maturities = np.atleast_1d(np.asarray(maturity_yrs, dtype=np.float64))
+        atm_vols = np.atleast_1d(np.asarray(atm_vol_ann, dtype=np.float64))
+        rr_25 = np.atleast_1d(np.asarray(rr_25_ann, dtype=np.float64))
+        bf_25 = np.atleast_1d(np.asarray(bf_25_ann, dtype=np.float64))
+
+        m_len = len(maturities)
+        if not (
+            len(atm_vols) == m_len
+            and len(rr_25) == m_len
+            and len(bf_25) == m_len
+        ):
+            msg = (
+                f"maturity_yrs, atm_vol_ann, rr_25_ann, bf_25_ann must have "
+                f"identical length, got lengths "
+                f"{[m_len, len(atm_vols), len(rr_25), len(bf_25)]}"
+            )
+            raise ValueError(msg)
+
+        if np.any(maturities <= 0.0):
+            msg = "All maturity_yrs must be strictly positive."
+            raise ValueError(msg)
+        if np.any(atm_vols <= 0.0):
+            msg = "All atm_vol_ann must be strictly positive."
+            raise ValueError(msg)
+
+        rr_10 = (
+            np.atleast_1d(np.asarray(rr_10_ann, dtype=np.float64))
+            if rr_10_ann is not None
+            else None
+        )
+        bf_10 = (
+            np.atleast_1d(np.asarray(bf_10_ann, dtype=np.float64))
+            if bf_10_ann is not None
+            else None
+        )
+        if (rr_10 is not None) != (bf_10 is not None):
+            msg = "Both rr_10_ann and bf_10_ann must be provided together."
+            raise ValueError(msg)
+        if rr_10 is not None and len(rr_10) != m_len:
+            msg = (
+                f"rr_10_ann length ({len(rr_10)}) must match "
+                f"maturity_yrs length ({m_len})"
+            )
+            raise ValueError(msg)
+        if bf_10 is not None and len(bf_10) != m_len:
+            msg = (
+                f"bf_10_ann length ({len(bf_10)}) must match "
+                f"maturity_yrs length ({m_len})"
+            )
+            raise ValueError(msg)
+
+        all_quotes: list[tuple[float, float, str, float, float]] = []
+        for idx in range(m_len):
+            t_m = float(maturities[idx])
+            atm_m = float(atm_vols[idx])
+            rr25_m = float(rr_25[idx])
+            bf25_m = float(bf_25[idx])
+            rr10_m = float(rr_10[idx]) if rr_10 is not None else None
+            bf10_m = float(bf_10[idx]) if bf_10 is not None else None
+
+            data_m = convert_rr_bf_to_strikes_and_vols(
+                spot_fx=spot_fx,
+                maturity_yrs=t_m,
+                atm_vol_ann=atm_m,
+                rr_25_ann=rr25_m,
+                bf_25_ann=bf25_m,
+                rr_10_ann=rr10_m,
+                bf_10_ann=bf10_m,
+                domestic_rate_ann=domestic_rate_ann,
+                foreign_rate_ann=foreign_rate_ann,
+                discount_curve_domestic_yrs=discount_curve_domestic_yrs,
+                discount_factors_domestic=discount_factors_domestic,
+                discount_curve_foreign_yrs=discount_curve_foreign_yrs,
+                discount_factors_foreign=discount_factors_foreign,
+                delta_type=delta_type,
+                atm_convention=atm_convention,
+            )
+            df_d_m = float(data_m["df_domestic"])
+            f_m = float(data_m["forward"])
+            sqrt_t_m = np.sqrt(t_m)
+
+            for k_val, v_val, opt_type, p_mkt in zip(
+                data_m["strikes"],
+                data_m["vols"],
+                data_m["option_types"],
+                data_m["market_prices"],
+                strict=True,
+            ):
+                d1 = (
+                    np.log(f_m / k_val) + 0.5 * (v_val**2) * t_m
+                ) / (v_val * sqrt_t_m)
+                vega = (
+                    df_d_m
+                    * f_m
+                    * sqrt_t_m
+                    * float(np.exp(-0.5 * d1 * d1) / np.sqrt(2.0 * np.pi))
+                )
+                all_quotes.append(
+                    (
+                        t_m,
+                        float(k_val),
+                        str(opt_type),
+                        float(p_mkt),
+                        max(vega, 1e-6),
+                    )
+                )
+
+        def objective(x: np.ndarray) -> float:
+            if fixed_kappa is not None:
+                v0_c, theta_c, sigv_c, rho_c = x
+                kap_c = fixed_kappa
+            else:
+                v0_c, kap_c, theta_c, sigv_c, rho_c = x
+
+            if (
+                v0_c <= 0.0
+                or theta_c <= 0.0
+                or sigv_c < 0.0
+                or abs(rho_c) >= 1.0
+                or kap_c <= 0.0
+            ):
+                return 1e8
+
+            m_inst = cls(
+                spot_fx=spot_fx,
+                v_0=float(v0_c),
+                kappa_ann=float(kap_c),
+                theta_ann=float(theta_c),
+                sigma_v_ann=float(sigv_c),
+                rho=float(rho_c),
+                domestic_rate_ann=domestic_rate_ann,
+                foreign_rate_ann=foreign_rate_ann,
+                discount_curve_domestic_yrs=discount_curve_domestic_yrs,
+                discount_factors_domestic=discount_factors_domestic,
+                discount_curve_foreign_yrs=discount_curve_foreign_yrs,
+                discount_factors_foreign=discount_factors_foreign,
+            )
+
+            total_loss = 0.0
+            for t_val, k_val, opt_type, p_mkt, vega_val in all_quotes:
+                try:
+                    p_h = m_inst.closed_form_option_price(k_val, t_val, opt_type)
+                    err = (p_h - p_mkt) / vega_val
+                    total_loss += err * err
+                except Exception:
+                    return 1e8
+            return float(total_loss)
+
+        if initial_params is not None:
+            if fixed_kappa is not None:
+                x0 = [
+                    initial_params.v_0,
+                    initial_params.theta_ann,
+                    initial_params.sigma_v_ann,
+                    initial_params.rho,
+                ]
+            else:
+                x0 = [
+                    initial_params.v_0,
+                    initial_params.kappa_ann,
+                    initial_params.theta_ann,
+                    initial_params.sigma_v_ann,
+                    initial_params.rho,
+                ]
+        else:
+            v0_init = float(atm_vols[0] ** 2)
+            theta_init = float(atm_vols[-1] ** 2)
+            rho_init = float(
+                np.clip(rr_25[0] / max(2.0 * atm_vols[0], 1e-6), -0.75, 0.75)
+            )
+            sigma_v_init = float(np.clip(4.0 * bf_25[0], 0.05, 1.5))
+            if fixed_kappa is not None:
+                x0 = [v0_init, theta_init, sigma_v_init, rho_init]
+            else:
+                x0 = [v0_init, 2.0, theta_init, sigma_v_init, rho_init]
+
+        if fixed_kappa is not None:
+            bounds = [
+                (1e-5, 1.5),
+                (1e-5, 1.5),
+                (1e-4, 3.0),
+                (-0.999, 0.999),
+            ]
+        else:
+            bounds = [
+                (1e-5, 1.5),
+                (0.05, 20.0),
+                (1e-5, 1.5),
+                (1e-4, 3.0),
+                (-0.999, 0.999),
+            ]
+
+        opt_res = minimize(
+            objective,
+            x0,
+            method="L-BFGS-B",
+            bounds=bounds,
+            options={"maxiter": max_iter, "ftol": 1e-10},
+        )
+        if not opt_res.success and opt_res.fun > 1e-2:
+            msg = f"Heston calibration to RR/BF failed to converge: {opt_res.message}"
+            raise RuntimeError(msg)
+
+        if fixed_kappa is not None:
+            calib_v0, calib_theta, calib_sigma_v, calib_rho = opt_res.x
+            calib_kappa = fixed_kappa
+        else:
+            calib_v0, calib_kappa, calib_theta, calib_sigma_v, calib_rho = opt_res.x
+
+        return cls(
+            spot_fx=spot_fx,
+            v_0=float(calib_v0),
+            kappa_ann=float(calib_kappa),
+            theta_ann=float(calib_theta),
+            sigma_v_ann=float(calib_sigma_v),
+            rho=float(calib_rho),
+            domestic_rate_ann=domestic_rate_ann,
+            foreign_rate_ann=foreign_rate_ann,
+            discount_curve_domestic_yrs=discount_curve_domestic_yrs,
+            discount_factors_domestic=discount_factors_domestic,
+            discount_curve_foreign_yrs=discount_curve_foreign_yrs,
+            discount_factors_foreign=discount_factors_foreign,
+        )
 
     @property
     def params(self) -> HestonFXParams:
@@ -498,3 +794,269 @@ class HestonFXModel(FXModel):
         )
 
         return times, v_paths, x_dummy, fx_spot
+
+
+def convert_rr_bf_to_strikes_and_vols(
+    spot_fx: float,
+    maturity_yrs: float,
+    atm_vol_ann: float,
+    rr_25_ann: float,
+    bf_25_ann: float,
+    rr_10_ann: float | None = None,
+    bf_10_ann: float | None = None,
+    domestic_rate_ann: float = 0.0,
+    foreign_rate_ann: float = 0.0,
+    discount_curve_domestic_yrs: np.ndarray | None = None,
+    discount_factors_domestic: np.ndarray | None = None,
+    discount_curve_foreign_yrs: np.ndarray | None = None,
+    discount_factors_foreign: np.ndarray | None = None,
+    delta_type: str = "forward",
+    atm_convention: str = "atm_forward",
+) -> dict[str, typing.Any]:
+    """Convert ATM, Risk Reversal, and Butterfly option quotes to strikes and vols.
+
+    Constructs 3-pillar (25-delta put, ATM, 25-delta call) or 5-pillar
+    (including 10-delta options when provided) smile coordinates under the
+    Garman-Kohlhagen / Black-76 framework.
+
+    Args:
+        spot_fx: Spot exchange rate S_0 (domestic per unit foreign).
+        maturity_yrs: Option maturity horizon in years (T > 0).
+        atm_vol_ann: ATM volatility (annualised decimal).
+        rr_25_ann: 25-delta Risk Reversal quote (vol_25C - vol_25P).
+        bf_25_ann: 25-delta Butterfly quote ((vol_25C + vol_25P)/2 - atm_vol).
+        rr_10_ann: Optional 10-delta Risk Reversal quote.
+        bf_10_ann: Optional 10-delta Butterfly quote.
+        domestic_rate_ann: Constant domestic interest rate (annualised).
+        foreign_rate_ann: Constant foreign interest rate (annualised).
+        discount_curve_domestic_yrs: Optional domestic curve pillar tenors.
+        discount_factors_domestic: Optional domestic discount factors.
+        discount_curve_foreign_yrs: Optional foreign curve pillar tenors.
+        discount_factors_foreign: Optional foreign discount factors.
+        delta_type: Delta quotation convention: 'forward' (default) or 'spot'.
+        atm_convention: ATM strike convention: 'atm_forward' (default, K=F)
+            or 'dns'/'delta_neutral' (delta-neutral straddle).
+
+    Returns:
+        Dictionary containing:
+        - ``"strikes"``: 1-D array of option strike prices sorted ascending.
+        - ``"vols"``: 1-D array of implied volatilities (annualised decimals).
+        - ``"deltas"``: 1-D array of option delta values.
+        - ``"option_types"``: List of option types ('put' or 'call').
+        - ``"market_prices"``: 1-D array of Garman-Kohlhagen option prices.
+        - ``"forward"``: Forward FX rate F(0, T).
+        - ``"df_domestic"``: Domestic discount factor P_d(0, T).
+        - ``"df_foreign"``: Foreign discount factor P_f(0, T).
+
+    Raises:
+        ValueError: If spot_fx, maturity_yrs, or atm_vol_ann are non-positive,
+            if delta_type or atm_convention is invalid, or if only one of
+            10-delta quotes is provided.
+    """
+    if spot_fx <= 0.0:
+        msg = f"spot_fx must be strictly positive, got {spot_fx}"
+        raise ValueError(msg)
+    if maturity_yrs <= 0.0:
+        msg = f"maturity_yrs must be strictly positive, got {maturity_yrs}"
+        raise ValueError(msg)
+    if atm_vol_ann <= 0.0:
+        msg = f"atm_vol_ann must be strictly positive, got {atm_vol_ann}"
+        raise ValueError(msg)
+
+    d_type = delta_type.strip().lower()
+    if d_type not in ("forward", "spot"):
+        msg = f"delta_type must be 'forward' or 'spot', got '{delta_type}'"
+        raise ValueError(msg)
+
+    a_conv = atm_convention.strip().lower()
+    if a_conv not in ("atm_forward", "dns", "delta_neutral"):
+        msg = (
+            f"atm_convention must be 'atm_forward', 'dns', or 'delta_neutral', "
+            f"got '{atm_convention}'"
+        )
+        raise ValueError(msg)
+
+    has_10d = (rr_10_ann is not None) or (bf_10_ann is not None)
+    if has_10d and (rr_10_ann is None or bf_10_ann is None):
+        msg = "Both rr_10_ann and bf_10_ann must be provided together."
+        raise ValueError(msg)
+
+    def _get_df(
+        curve_yrs: np.ndarray | None,
+        dfs: np.ndarray | None,
+        rate: float,
+        t: float,
+    ) -> float:
+        if curve_yrs is not None and dfs is not None:
+            log_dfs = np.log(np.maximum(dfs, 1e-18))
+            interp_log = float(np.interp(float(t), curve_yrs, log_dfs))
+            return float(np.exp(interp_log))
+        return float(np.exp(-rate * t))
+
+    df_d = _get_df(
+        discount_curve_domestic_yrs,
+        discount_factors_domestic,
+        domestic_rate_ann,
+        maturity_yrs,
+    )
+    df_f = _get_df(
+        discount_curve_foreign_yrs,
+        discount_factors_foreign,
+        foreign_rate_ann,
+        maturity_yrs,
+    )
+    forward = spot_fx * df_f / max(df_d, 1e-18)
+
+    vol_c25 = atm_vol_ann + bf_25_ann + 0.5 * rr_25_ann
+    vol_p25 = atm_vol_ann + bf_25_ann - 0.5 * rr_25_ann
+    if vol_c25 <= 0.0 or vol_p25 <= 0.0:
+        msg = (
+            f"Resulting 25-delta volatilities must be positive "
+            f"(vol_c25={vol_c25}, vol_p25={vol_p25})"
+        )
+        raise ValueError(msg)
+
+    sqrt_t = np.sqrt(maturity_yrs)
+
+    def _calc_k(delta_val: float, vol_val: float, is_call: bool) -> float:
+        if d_type == "spot":
+            p_val = float(
+                np.clip(delta_val / max(df_f, 1e-18), 1e-12, 1.0 - 1e-12)
+            )
+        else:
+            p_val = float(np.clip(delta_val, 1e-12, 1.0 - 1e-12))
+        if is_call:
+            d1_val = float(ndtri(p_val))
+        else:
+            d1_val = -float(ndtri(p_val))
+        ln_f_over_k = (
+            d1_val * vol_val * sqrt_t - 0.5 * (vol_val**2) * maturity_yrs
+        )
+        return float(forward * np.exp(-ln_f_over_k))
+
+    k_c25 = _calc_k(0.25, vol_c25, True)
+    k_p25 = _calc_k(0.25, vol_p25, False)
+
+    if a_conv in ("dns", "delta_neutral"):
+        k_atm = forward * np.exp(0.5 * (atm_vol_ann**2) * maturity_yrs)
+    else:
+        k_atm = forward
+
+    if has_10d:
+        assert rr_10_ann is not None and bf_10_ann is not None
+        vol_c10 = atm_vol_ann + bf_10_ann + 0.5 * rr_10_ann
+        vol_p10 = atm_vol_ann + bf_10_ann - 0.5 * rr_10_ann
+        if vol_c10 <= 0.0 or vol_p10 <= 0.0:
+            msg = (
+                f"Resulting 10-delta volatilities must be positive "
+                f"(vol_c10={vol_c10}, vol_p10={vol_p10})"
+            )
+            raise ValueError(msg)
+        k_c10 = _calc_k(0.10, vol_c10, True)
+        k_p10 = _calc_k(0.10, vol_p10, False)
+
+        strikes = np.array(
+            [k_p10, k_p25, k_atm, k_c25, k_c10], dtype=np.float64
+        )
+        vols = np.array(
+            [vol_p10, vol_p25, atm_vol_ann, vol_c25, vol_c10],
+            dtype=np.float64,
+        )
+        deltas = np.array([-0.10, -0.25, 0.50, 0.25, 0.10], dtype=np.float64)
+        option_types = ["put", "put", "call", "call", "call"]
+    else:
+        strikes = np.array([k_p25, k_atm, k_c25], dtype=np.float64)
+        vols = np.array([vol_p25, atm_vol_ann, vol_c25], dtype=np.float64)
+        deltas = np.array([-0.25, 0.50, 0.25], dtype=np.float64)
+        option_types = ["put", "call", "call"]
+
+    mkt_prices = np.empty(len(strikes), dtype=np.float64)
+    for i, (k_val, v_val, opt_type) in enumerate(
+        zip(strikes, vols, option_types, strict=True)
+    ):
+        d1 = (
+            np.log(forward / k_val) + 0.5 * (v_val**2) * maturity_yrs
+        ) / (v_val * sqrt_t)
+        d2 = d1 - v_val * sqrt_t
+        if opt_type == "call":
+            p = df_d * (forward * float(ndtr(d1)) - k_val * float(ndtr(d2)))
+        else:
+            p = df_d * (k_val * float(ndtr(-d2)) - forward * float(ndtr(-d1)))
+        mkt_prices[i] = max(0.0, p)
+
+    return {
+        "strikes": strikes,
+        "vols": vols,
+        "deltas": deltas,
+        "option_types": option_types,
+        "market_prices": mkt_prices,
+        "forward": forward,
+        "df_domestic": df_d,
+        "df_foreign": df_f,
+    }
+
+
+def malz_delta_smile(
+    delta: float | np.ndarray,
+    atm_vol_ann: float,
+    rr_25_ann: float,
+    bf_25_ann: float,
+    rr_10_ann: float | None = None,
+    bf_10_ann: float | None = None,
+) -> float | np.ndarray:
+    """Evaluate the Malz (1997) continuous volatility smile as a function of call delta.
+
+    Computes implied volatility for call deltas in (0, 1) matching the ATM, 25-delta,
+    and optional 10-delta Risk Reversal and Butterfly quotes.
+
+    Args:
+        delta: Call delta(s) in (0, 1). Scalar float or NumPy array.
+        atm_vol_ann: ATM volatility (annualised decimal).
+        rr_25_ann: 25-delta Risk Reversal (vol_25C - vol_25P).
+        bf_25_ann: 25-delta Butterfly ((vol_25C + vol_25P)/2 - atm_vol).
+        rr_10_ann: Optional 10-delta Risk Reversal (vol_10C - vol_10P).
+        bf_10_ann: Optional 10-delta Butterfly ((vol_10C + vol_10P)/2 - atm_vol).
+
+    Returns:
+        Interpolated implied volatility (scalar or array).
+    """
+    is_scalar = np.isscalar(delta)
+    d_arr = np.asarray(delta, dtype=np.float64)
+    if np.any(d_arr <= 0.0) or np.any(d_arr >= 1.0):
+        msg = (
+            f"delta must be strictly within (0, 1), "
+            f"got min={np.min(d_arr)}, max={np.max(d_arr)}"
+        )
+        raise ValueError(msg)
+    if atm_vol_ann <= 0.0:
+        raise ValueError(
+            f"atm_vol_ann must be strictly positive, got {atm_vol_ann}"
+        )
+
+    x = d_arr - 0.5
+    if rr_10_ann is None or bf_10_ann is None:
+        res = atm_vol_ann - 2.0 * rr_25_ann * x + 16.0 * bf_25_ann * (x**2)
+    else:
+        a_odd_mat = np.array(
+            [[-0.25, -0.25**3], [-0.40, -0.40**3]], dtype=np.float64
+        )
+        b_odd_vec = np.array(
+            [0.5 * rr_25_ann, 0.5 * rr_10_ann], dtype=np.float64
+        )
+        a1, a3 = np.linalg.solve(a_odd_mat, b_odd_vec)
+
+        a_even_mat = np.array(
+            [[0.25**2, 0.25**4], [0.40**2, 0.40**4]], dtype=np.float64
+        )
+        b_even_vec = np.array([bf_25_ann, bf_10_ann], dtype=np.float64)
+        a2, a4 = np.linalg.solve(a_even_mat, b_even_vec)
+
+        res = (
+            atm_vol_ann
+            + a1 * x
+            + a2 * (x**2)
+            + a3 * (x**3)
+            + a4 * (x**4)
+        )
+
+    return float(res) if is_scalar else res

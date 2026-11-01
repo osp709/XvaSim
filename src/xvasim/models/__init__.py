@@ -22,6 +22,7 @@ Public API
   - :func:`list_available_models`
 - Interest rate models:
   - :class:`LGMModel`, :class:`LGMParams`
+  - :class:`TwoFactorLGM`, :class:`TwoFactorLGMParams`
   - :class:`HullWhite1FModel`, :class:`HullWhite1FParams`
   - :class:`VasicekModel`, :class:`VasicekParams`
   - :class:`CIRInterestRateModel`, :class:`CIRInterestRateParams`
@@ -75,6 +76,8 @@ from .ir import (
     HullWhite1FParams,
     LGMModel,
     LGMParams,
+    TwoFactorLGM,
+    TwoFactorLGMParams,
     VasicekModel,
     VasicekParams,
 )
@@ -114,6 +117,8 @@ __all__ = [
     "StochasticModel",
     "TwoCurrencyFXModel",
     "TwoCurrencyFXParams",
+    "TwoFactorLGM",
+    "TwoFactorLGMParams",
     "VasicekModel",
     "VasicekParams",
     "convert_rr_bf_to_strikes_and_vols",

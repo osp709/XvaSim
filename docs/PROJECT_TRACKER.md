@@ -9,7 +9,7 @@ Living status used by human and AI contributors to keep the project's progress v
 | Branch | `main` (in sync with `origin/main`) |
 | Package version | 0.1.0 |
 | Python | 3.14 (repo requires `>=3.14`) |
-| Tests | 474 passing (pytest), dual-runner compatible (unittest) |
+| Tests | 483 passing (pytest), dual-runner compatible (unittest) |
 | Coverage | 97.3% (floor: 95.0%) |
 | Ruff lint | clean |
 | Pyrefly type check | clean (0 errors) |
@@ -102,6 +102,7 @@ Living status used by human and AI contributors to keep the project's progress v
 - [x] `CSA` collateral specification + `compute_collateral_balance`; collateralized exposure and COLVA wired into `compute_portfolio_xva`.
 - [x] `TwoCurrencyFXModel` implements `domestic_discount_factor`/`foreign_discount_factor` abstract methods.
 - [x] Extended CSA modelling: collateral reinvestment (`reinvestment_rate_ann`) and initial-margin segregation (`im_segregated`) wired into the collateralized XVA ledger.
+- [x] Two-factor Gaussian IR / multi-currency LGM extension: `TwoFactorLGM` + `TwoFactorLGMParams` (registry keys `two_factor_lgm`, `two_factor_gaussian`) combining two independent Gaussian factors sharing κ into the combined state $x = x_1 + x_2$ with $\zeta(t) = \zeta_1(t) + \zeta_2(t)$.
 
 ### Greeks & Sensitivities
 - [x] NumPy forward-mode AD engine: `Dual` (first order) and `Dual2` (second order) with arithmetic, `exp`/`log`/`sqrt`/`erf`/`norm_cdf`/`relu`/`mean` operators.
@@ -112,7 +113,7 @@ Living status used by human and AI contributors to keep the project's progress v
 - [x] AD-vs-analytical Black-76 and AD-vs-finite-difference convergence benchmarks.
 
 ### Quality, Tests & Hygiene
-- [x] 456 tests across unit / integration / benchmarks; dual pytest + unittest.
+- [x] 483 tests across unit / integration / benchmarks; dual pytest + unittest.
 - [x] Analytical-vs-MC, path-convergence, and AD-vs-analytical/FD Greeks benchmarks.
 - [x] 97.3% coverage (above 95.0% floor).
 - [x] Git hygiene: `*.pyc`, `.coverage`, caches untracked and ignored.
@@ -123,14 +124,14 @@ Living status used by human and AI contributors to keep the project's progress v
 
 ### Backlog / Ideas
 - [x] Additional XVA metrics: collateral/FVA refinements (full CSA modelling with rehypothecation, initial-margin segregation) — landed via `CSA.reinvestment_rate_ann` and `CSA.im_segregated` (2026-11-01).
-- [ ] Model: two-factor Gaussian IR / multi-currency LGM extension.
+- [x] Model: two-factor Gaussian IR / multi-currency LGM extension — landed via `TwoFactorLGM` / `TwoFactorLGMParams` with registry keys `two_factor_lgm`, `two_factor_gaussian` (2026-11-01).
 - [ ] Greeks for additional trade types (interest-rate/CPI derivatives) and higher-order / cross-gamma seeds beyond the `spot_fx` diagonal.
 
 ---
 
 ## Current Focus (In Progress)
 
-- Bermudan swaption & exercise-boundary pricing landed: `price_bermudan_swaption` / `benchmark_price_bermudan_swaption` in `pricing_engine.py` with exact LGM backward induction + `exercise_boundary_state`, model-agnostic cross-fitted LSM Monte Carlo, and `n_paths=None` exact return; 456 tests, coverage 97.3%, all gates green.
+- Bermudan swaption & exercise-boundary pricing landed: `price_bermudan_swaption` / `benchmark_price_bermudan_swaption` in `pricing_engine.py` with exact LGM backward induction + `exercise_boundary_state`, model-agnostic cross-fitted LSM Monte Carlo, and `n_paths=None` exact return; 483 tests, coverage 97.3%, all gates green.
 - European swaption benchmark fixed: `benchmark_price_swaption` now conditions on the Gaussian state and integrates the exact conditional-discount integrand with a kink-aware Gauss-Legendre split at the exercise boundary, removing a ~1.1% high bias from the old 2D Gauss-Hermite rule; it reproduces the single-exercise Bermudan to ~1e-10.
 - COLVA & CSA collateral stable: `CSA` collateral specification + `compute_collateral_balance` in `portfolio.py`, `compute_colva` (funding/remuneration legs) in `cva_engine.py`, collateralized exposure and COLVA wired into `compute_total_xva`/`compute_portfolio_xva`.
 - Options, rates & FX expansion stable: interest-rate cap/floor (`price_cap_floor`), STIR interest-rate future (`price_stir_future`), FX digital option (`price_digital_option`).
@@ -138,7 +139,8 @@ Living status used by human and AI contributors to keep the project's progress v
 - YoY inflation analytical benchmark stable (`benchmark_price_year_on_year_inflation_swap`).
 - Portfolio & Exposure layer and end-to-end XVA ledger stable.
 - Extended CSA modelling landed (2026-11-01): `CSA` gains collateral reinvestment (`reinvestment_rate_ann`) and initial-margin segregation (`im_segregated`); reinvestment supersedes the collateral remuneration rate in the COLVA leg, and segregation excludes posted IM from CSA netting so the unnetted exposure is funded via MVA; 474 tests, coverage 97.3%, all gates green.
-- Next up: backlog ideas — two-factor Gaussian IR model, Greeks for additional trade types, extended CSA/rehypothecation follow-ups.
+- Two-factor LGM landed (2026-11-01): `TwoFactorLGM` + `TwoFactorLGMParams` registered as `two_factor_lgm` / `two_factor_gaussian`; two independent Gaussian factors share κ with combined state $x = x_1 + x_2$ and summed accumulated variance; unit tests added (9 new) covering init contracts, summed ζ, reduce-to-single-factor equivalence, swaption pricing, bonds, and path simulation; 483 tests, coverage 97.3%, all gates green.
+- Next up: backlog ideas — Greeks for additional trade types, extended CSA/rehypothecation follow-ups.
 
 ## How to Update
 

@@ -153,6 +153,7 @@ All models are registered via `ModelRegistry` and constructible through the `cre
 | Risk factor | Concrete class | Registry keys |
 |---|---|---|
 | `interest_rate` | `LGMModel` | `lgm`, `linear_gauss_markov` |
+| `interest_rate` | `TwoFactorLGM` | `two_factor_lgm`, `two_factor_gaussian` |
 | `interest_rate` | `HullWhite1FModel` | `hull_white`, `hull_white_1f`, `hw1f` |
 | `interest_rate` | `VasicekModel` | `vasicek` |
 | `interest_rate` | `CIRInterestRateModel` | `cir`, `cir_ir`, `cox_ingersoll_ross` |
@@ -167,7 +168,7 @@ Simulation return contracts: IR `simulate_paths(times, n_paths, ...)` returns an
 
 ## No Legacy Preservation
 
-- Do NOT preserve backwards compatibility with deprecated parameter dataclasses, deprecated registry keys, or deprecated aliases. The legacy `FXLGMParams` shim has been removed from `pricing_engine.py`; do not reintroduce it. The current parameter dataclasses (`LGMParams`, `HullWhite1FParams`, `VasicekParams`, `CIRInterestRateParams`, `CIRHazardRateParams`, `GarmanKohlhagenFXParams`, `HestonFXParams`, `TwoCurrencyFXParams`, `JarrowYildirimParams`, `BlackInflationParams`) are canonical, first-class API — never wrap them in legacy shims.
+- Do NOT preserve backwards compatibility with deprecated parameter dataclasses, deprecated registry keys, or deprecated aliases. The legacy `FXLGMParams` shim has been removed from `pricing_engine.py`; do not reintroduce it. The current parameter dataclasses (`LGMParams`, `TwoFactorLGMParams`, `HullWhite1FParams`, `VasicekParams`, `CIRInterestRateParams`, `CIRHazardRateParams`, `GarmanKohlhagenFXParams`, `HestonFXParams`, `TwoCurrencyFXParams`, `JarrowYildirimParams`, `BlackInflationParams`) are canonical, first-class API — never wrap them in legacy shims.
 - When an interface changes, update every caller, export, test, and docs file to the latest API in the same change.
 - Remove obsolete shims instead of wrapping them.
 
@@ -190,6 +191,7 @@ Simulation return contracts: IR `simulate_paths(times, n_paths, ...)` returns an
 ### Interest Rate Models
 
 - **LGM (Linear Gauss-Markov)**: zero-mean Gaussian state $dx(t) = -\kappa x(t)\,dt + \sigma(t)\,dW(t)$, analytical discount bond $P(t,T) = \frac{P(0,T)}{P(0,t)}\exp\left(-H(T)x(t)-\frac{1}{2}(H(T)^2-H(t)^2)\zeta(t)\right)$ with $H(t)=\frac{1-e^{-\kappa t}}{\kappa}$.
+- **Two-Factor LGM**: two independent Gaussian factors sharing mean-reversion speed $\kappa$; combined state $x = x_1 + x_2$ with accumulated variance $\zeta(t) = \zeta_1(t) + \zeta_2(t)$ (equivalently $\sigma_{\text{eff}}(t) = \sqrt{\sigma_1^2(t)+\sigma_2^2(t)}$ on the shared volatility grid); all inherited LGM analytic machinery (bonds, accumulated variance, swaption normal prices) applies to the combined state. Registry keys: `two_factor_lgm`, `two_factor_gaussian`.
 - **Hull-White 1-Factor (HW1F)**: $dr(t) = (\theta(t)-a\,r(t))\,dt+\sigma\,dW(t)$, exact term-structure fitting to the initial discount curve, analytical bond via $B(t,T)=\frac{1-e^{-a(T-t)}}{a}$.
 - **Vasicek**: mean-reverting Gaussian diffusion $dr(t)=\kappa(\theta-r(t))\,dt+\sigma\,dW(t)$.
 - **CIR**: mean-reverting square-root diffusion $dr(t)=\kappa(\theta-r(t))\,dt+\sigma\sqrt{r(t)}\,dW(t)$, non-negative when the Feller condition $2\kappa\theta \ge \sigma^2$ holds.

@@ -12,6 +12,7 @@ from xvasim.models.inflation.black_inflation import BlackInflationModel
 from xvasim.models.ir.cir import CIRInterestRateModel
 from xvasim.models.ir.hull_white import HullWhite1FModel
 from xvasim.models.ir.lgm import LGMModel
+from xvasim.models.ir.two_factor_lgm import TwoFactorLGM
 from xvasim.models.ir.vasicek import VasicekModel
 from xvasim.models.registry import (
     ModelRegistry,
@@ -36,6 +37,8 @@ class TestModelRegistry(unittest.TestCase):
         self.assertIn("cir", ir_models)
         self.assertIn("cir_ir", ir_models)
         self.assertIn("cox_ingersoll_ross", ir_models)
+        self.assertIn("two_factor_lgm", ir_models)
+        self.assertIn("two_factor_gaussian", ir_models)
 
     def test_registered_credit_models(self) -> None:
         """Verify default credit models are registered."""
@@ -95,6 +98,17 @@ class TestModelRegistry(unittest.TestCase):
 
         cir = create_ir_model("cir", kappa_ann=0.3, theta_ann=0.035)
         self.assertIsInstance(cir, CIRInterestRateModel)
+
+        two_factor = create_ir_model(
+            "two_factor_lgm",
+            kappa_ann=0.03,
+            sigma_grid_yrs=np.array([10.0]),
+            sigma_values_ann=np.array([[0.01], [0.01]]),
+            discount_curve_yrs=tenors,
+            discount_factors=dfs,
+        )
+        self.assertIsInstance(two_factor, TwoFactorLGM)
+        self.assertEqual(two_factor.num_factors, 2)
 
     def test_create_credit_model_factory(self) -> None:
         """Test creating Credit models via factory helper create_credit_model."""

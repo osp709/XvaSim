@@ -61,16 +61,10 @@ def benchmark_price_foreign_exchange_forward(
             fx_model.foreign_ir_model.interpolate_discount_factor(maturity_yrs)
         )
         spot = fx_model.spot_fx
-    elif hasattr(fx_model, "domestic_discount_factor") and hasattr(
-        fx_model, "foreign_discount_factor"
-    ):
+    else:
         df_d = float(fx_model.domestic_discount_factor(maturity_yrs))
         df_f = float(fx_model.foreign_discount_factor(maturity_yrs))
-        spot = float(getattr(fx_model, "spot_fx", 1.0))
-    else:
-        df_d = 1.0
-        df_f = 1.0
-        spot = float(getattr(fx_model, "spot_fx", 1.0))
+        spot = float(fx_model.spot_fx)
 
     fwd_fx = spot * (df_f / max(df_d, 1e-18))
     price = notional * (fwd_fx - strike) * df_d
@@ -156,11 +150,8 @@ def price_foreign_exchange_forward(
         )
         fx_paths = sim_res[-1] if isinstance(sim_res, tuple) else sim_res
         s_t = fx_paths[:, -1]
-        if hasattr(fx_model, "domestic_discount_factor"):
-            df_val = float(fx_model.domestic_discount_factor(maturity_yrs))
-            df_t = np.full(n_paths, df_val, dtype=np.float64)
-        else:
-            df_t = np.ones(n_paths, dtype=np.float64)
+        df_val = float(fx_model.domestic_discount_factor(maturity_yrs))
+        df_t = np.full(n_paths, df_val, dtype=np.float64)
 
     payoff = notional * (s_t - strike) * df_t
     price = float(np.mean(payoff))
@@ -218,37 +209,14 @@ def benchmark_price_foreign_exchange_option(
     Returns:
         :class:`PricingResult` containing benchmark ``"price"`` and diagnostics.
     """
-    if isinstance(option_type, str):
-        try:
-            resolved = OptionType(option_type.strip().lower())
-        except ValueError:
-            msg = (
-                f"option_type must be OptionType.CALL, OptionType.PUT, "
-                f"'call', or 'put', got {option_type!r}"
-            )
-            raise ValueError(msg) from None
-    elif isinstance(option_type, OptionType):
-        resolved = option_type
-    else:
-        msg = (
-            f"option_type must be an OptionType or str, "
-            f"got {type(option_type).__name__}"
-        )
-        raise TypeError(msg)
-
-    is_call = resolved is OptionType.CALL
+    is_call = _resolve_option_type(option_type)
     fx_model = _resolve_fx_model(model=model, params=params)
 
     if hasattr(fx_model, "closed_form_option_price"):
-        opt_str = (
-            resolved.value
-            if isinstance(resolved, OptionType)
-            else str(resolved).lower()
-        )
         res_val = fx_model.closed_form_option_price(
             strike=strike,
             maturity_yrs=maturity_yrs,
-            option_type=opt_str,
+            option_type="call" if is_call else "put",
             notional=notional,
         )
         return PricingResult(price=float(res_val))
@@ -354,24 +322,7 @@ def price_foreign_exchange_option(
         ValueError: If *option_type* is not a valid
             :class:`OptionType` member or recognised string.
     """
-    if isinstance(option_type, str):
-        try:
-            resolved = OptionType(option_type.strip().lower())
-        except ValueError:
-            msg = (
-                f"option_type must be OptionType.CALL, OptionType.PUT, "
-                f"'call', or 'put', got {option_type!r}"
-            )
-            raise ValueError(msg) from None
-    elif isinstance(option_type, OptionType):
-        resolved = option_type
-    else:
-        msg = (
-            f"option_type must be an OptionType or str, "
-            f"got {type(option_type).__name__}"
-        )
-        raise TypeError(msg)
-
+    is_call = _resolve_option_type(option_type)
     fx_model = _resolve_fx_model(model=model, params=params)
 
     if isinstance(fx_model, TwoCurrencyFXModel):
@@ -397,13 +348,10 @@ def price_foreign_exchange_option(
         )
         fx_paths = sim_res[-1] if isinstance(sim_res, tuple) else sim_res
         s_t = fx_paths[:, -1]
-        if hasattr(fx_model, "domestic_discount_factor"):
-            df_val = float(fx_model.domestic_discount_factor(maturity_yrs))
-            df_t = np.full(n_paths, df_val, dtype=np.float64)
-        else:
-            df_t = np.ones(n_paths, dtype=np.float64)
+        df_val = float(fx_model.domestic_discount_factor(maturity_yrs))
+        df_t = np.full(n_paths, df_val, dtype=np.float64)
 
-    if resolved is OptionType.CALL:
+    if is_call:
         intrinsic = np.maximum(s_t - strike, 0.0)
     else:
         intrinsic = np.maximum(strike - s_t, 0.0)
@@ -418,7 +366,7 @@ def price_foreign_exchange_option(
             strike=strike,
             maturity_yrs=maturity_yrs,
             notional=notional,
-            option_type=resolved,
+            option_type="call" if is_call else "put",
         )
         ana_price: float | None = ana_res["price"]
     except (TypeError, NotImplementedError):
@@ -653,11 +601,8 @@ def price_digital_option(
         )
         fx_paths = sim_res[-1] if isinstance(sim_res, tuple) else sim_res
         s_t = fx_paths[:, -1]
-        if hasattr(fx_model, "domestic_discount_factor"):
-            df_val = float(fx_model.domestic_discount_factor(maturity_yrs))
-            df_t = np.full(n_paths, df_val, dtype=np.float64)
-        else:
-            df_t = np.ones(n_paths, dtype=np.float64)
+        df_val = float(fx_model.domestic_discount_factor(maturity_yrs))
+        df_t = np.full(n_paths, df_val, dtype=np.float64)
 
     if is_call:
         exercised = s_t > strike

@@ -29,7 +29,21 @@ from xvasim import (
     benchmark_price_zero_coupon_inflation_swap,
     compute_greeks,
 )
-from xvasim.greeks import Dual, Dual2, dual_exp, dual_log, dual_mean, dual_norm_cdf
+from xvasim.greeks import (
+    Dual,
+    Dual2,
+    _dual_cumsum_exclusive,
+    _dual_slice,
+    _inflation_nominal_df,
+    _inflation_real_df,
+    _run_forward_ad,
+    dual_exp,
+    dual_log,
+    dual_mean,
+    dual_norm_cdf,
+    dual_relu,
+)
+from xvasim.models.base import FXModel, InflationModel
 
 
 def _lgm_model(
@@ -795,3 +809,99 @@ class TestInflationGreeks(unittest.TestCase):
             math.isclose(res_rec.price, bench_rec, rel_tol=1e-9, abs_tol=1e-6)
         )
         self.assertGreater(float(res_rec.vega or 0.0), 0.0)
+
+    def test_dual_operators_and_error_guards(self) -> None:
+        """Cover Dual/Dual2 edge operators, reductions, and model validation guards."""
+        d1 = Dual(2.0, np.array([1.0]))
+        self.assertAlmostEqual(float((3.0 + d1).v), 5.0)
+        d1_mean = typing.cast(Dual, dual_mean(d1))
+        self.assertAlmostEqual(float(d1_mean.v), 2.0)
+        relu_arr = typing.cast(np.ndarray, dual_relu(np.array([-1.0, 2.0])))
+        self.assertAlmostEqual(float(relu_arr[1]), 2.0)
+
+        d2_diag = Dual2(2.0, np.array([1.0, 0.0]), np.array([0.0, 0.0]))
+        d2_full = Dual2(3.0, np.array([0.0, 1.0]), np.zeros((2, 2)))
+        comb = d2_diag + d2_full
+        self.assertTrue(comb.is_full_hessian)
+        self.assertAlmostEqual(float((6.0 / d2_full).v), 2.0)
+        self.assertAlmostEqual(float((d2_full**2).v), 9.0)
+        d2_mean = typing.cast(Dual2, dual_mean(d2_full))
+        self.assertAlmostEqual(float(d2_mean.v), 3.0)
+
+        with self.assertRaises(TypeError):
+            _ = d1**d1
+        with self.assertRaises(TypeError):
+            dual_relu(d2_full)
+        with self.assertRaises(TypeError):
+            _run_forward_ad(lambda p: typing.cast(typing.Any, 1.0), {"x": 1.0}, ("x",), 1)
+
+        # _dual_slice and _dual_cumsum_exclusive across Dual2, Dual, ndarray
+        vec_d2 = Dual2(np.array([1.0, 2.0]), np.ones((2, 1)), np.zeros((2, 1, 1)))
+        vec_d1 = Dual(np.array([1.0, 2.0]), np.ones((2, 1)))
+        vec_np = np.array([1.0, 2.0])
+        self.assertAlmostEqual(float(_dual_slice(vec_d2, 1).v), 2.0)
+        self.assertAlmostEqual(float(_dual_slice(vec_d1, 0).v), 1.0)
+        self.assertAlmostEqual(float(_dual_slice(vec_np, 1)), 2.0)
+        np.testing.assert_allclose(_dual_cumsum_exclusive(vec_d1).v, [0.0, 1.0])
+        np.testing.assert_allclose(_dual_cumsum_exclusive(vec_np), [0.0, 1.0])
+
+        # Unsupported InflationModel / FXModel without spot_fx guards
+        class DummyInf(InflationModel):
+            @property
+            def model_name(self) -> str:
+                return "dummy_inf"
+
+            @property
+            def base_cpi(self) -> float:
+                return 100.0
+
+            def forward_cpi(self, maturity_yrs: float) -> float:
+                return 100.0
+
+            def zero_coupon_inflation_swap_rate(self, maturity_yrs: float) -> float:
+                return 0.0
+
+            def simulate_paths(
+                self, maturity_yrs: float, n_paths: int, n_steps: int, *args: typing.Any, **kwargs: typing.Any
+            ) -> typing.Any:
+                raise NotImplementedError
+
+        self.assertEqual(
+            float(_inflation_nominal_df({"nominal_rate_shift_ann": 0.0}, DummyInf(), 0.0)),
+            1.0,
+        )
+        self.assertEqual(
+            float(_inflation_real_df({"real_rate_shift_ann": 0.0}, DummyInf(), 0.0)),
+            1.0,
+        )
+        with self.assertRaises(TypeError):
+            _inflation_nominal_df({"nominal_rate_shift_ann": 0.0}, DummyInf(), 1.0)
+        with self.assertRaises(TypeError):
+            _inflation_real_df({"real_rate_shift_ann": 0.0}, DummyInf(), 1.0)
+
+        class NoSpotFX(FXModel):
+            @property
+            def model_name(self) -> str:
+                return "no_spot"
+
+            @property
+            def spot_fx(self) -> float:
+                return float("nan")
+
+            def domestic_discount_factor(self, t: float | np.ndarray) -> np.ndarray:
+                return np.ones_like(t, dtype=np.float64)
+
+            def foreign_discount_factor(self, t: float | np.ndarray) -> np.ndarray:
+                return np.ones_like(t, dtype=np.float64)
+
+            def simulate_paths(
+                self, maturity_yrs: float, n_paths: int, n_steps: int, *args: typing.Any, **kwargs: typing.Any
+            ) -> typing.Any:
+                raise NotImplementedError
+
+        from xvasim import FXForwardTrade
+
+        with self.assertRaises(TypeError):
+            compute_greeks(FXForwardTrade("f", 10.0, 1.0, 1.0), "not_a_model")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            compute_greeks(FXForwardTrade("f", 10.0, 1.0, 1.0), NoSpotFX())

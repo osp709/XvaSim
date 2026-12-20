@@ -1,6 +1,7 @@
 """Unit tests for IR, Inflation, and multi-asset portfolio exposure & XVA."""
 
 import dataclasses
+import typing
 import unittest
 
 import numpy as np
@@ -43,6 +44,7 @@ from xvasim import (
     compute_portfolio_xva,
     simulate_market,
 )
+from xvasim.models.base import InflationModel
 
 
 def _lgm_model() -> LGMModel:
@@ -526,3 +528,148 @@ class TestMultiAssetPortfolioAndValidation(unittest.TestCase):
             simulate_market(gk, maturity_yrs=1.0, n_steps=0, n_paths=8)
         with self.assertRaises(ValueError):
             simulate_market(gk, maturity_yrs=1.0, n_steps=4, n_paths=0)
+
+    def test_portfolio_edge_validation_and_fallbacks(self) -> None:
+        """Cover trade validation, swaption edge cases, and inflation fallback branches."""
+        with self.assertRaises(ValueError):
+            FXForwardTrade("", 10.0, 1.2, 1.0)
+        with self.assertRaises(ValueError):
+            FXForwardTrade("bad-not", float("nan"), 1.2, 1.0)
+        with self.assertRaises(ValueError):
+            YearOnYearInflationSwapTrade("yoy-nan", 10.0, float("inf"), [1.0])
+
+        # Manual MarketSimulation with fx_variance_paths, TwoCurrency, and JY contexts
+        times = np.array([0.0, 0.5, 1.0], dtype=np.float64)
+        var_paths = np.full((4, 3), 0.04, dtype=np.float64)
+        sim_var = MarketSimulation(times_yrs=times, n_paths=4, fx_variance_paths=var_paths)
+        np.testing.assert_allclose(sim_var.domestic_state_paths, 0.04)
+
+        lgm = _lgm_model()
+        tenors, _dfs = get_standard_discount_curve()
+        for_lgm = LGMModel(
+            kappa_ann=0.04,
+            sigma_grid_yrs=np.array([1.0, 5.0]),
+            sigma_values_ann=np.array([0.01, 0.011]),
+            discount_curve_yrs=tenors,
+            discount_factors=np.exp(-0.02 * tenors),
+        )
+        two_ccy = TwoCurrencyFXModel(
+            domestic_ir_model=lgm,
+            foreign_ir_model=for_lgm,
+            spot_fx=1.15,
+            fx_vol_ann=0.10,
+            correlation_matrix=np.eye(3),
+        )
+        # Separate ir_model alongside TwoCurrencyFXModel hits standalone IR branch
+        other_lgm = _lgm_model()
+        sim_sep = simulate_market(
+            fx_model=two_ccy, ir_model=other_lgm, maturity_yrs=1.0, n_steps=2, n_paths=4
+        )
+        self.assertIsNotNone(sim_sep.ir_df_paths)
+
+        # Manual MarketSimulation with TwoCurrencyFXModel (ir_model=None) & JY (ir_model=None)
+        sim_two_manual = MarketSimulation(
+            times_yrs=times,
+            n_paths=4,
+            fx_model=two_ccy,
+            fx_spot_paths=np.full((4, 3), 1.15),
+            domestic_state_paths=np.zeros((4, 3)),
+            foreign_state_paths=np.zeros((4, 3)),
+            domestic_df_paths=np.ones((4, 3)),
+            foreign_df_paths=np.ones((4, 3)),
+        )
+        fra = ForwardRateAgreementTrade("fra-m", 100.0, 0.03, 0.5, 1.0)
+        self.assertEqual(fra.value_paths(sim_two_manual).shape, (4, 3))
+
+        jy = _jy_model()
+        sim_jy_manual = MarketSimulation(
+            times_yrs=times,
+            n_paths=4,
+            inflation_model=jy,
+            ir_state_paths=np.zeros((4, 3)),
+            cpi_index_paths=np.full((4, 3), 100.0),
+        )
+        self.assertEqual(fra.value_paths(sim_jy_manual).shape, (4, 3))
+
+        # SwaptionTrade on CIR raises NotImplementedError; deep ITM/OTM LGM hits no-sign-change
+        cir = _cir_ir_model()
+        sim_cir = simulate_market(ir_model=cir, maturity_yrs=2.0, n_steps=4, n_paths=4)
+        with self.assertRaises(NotImplementedError):
+            SwaptionTrade("sw-cir", 100.0, 0.5, 1.0, 0.03).value_paths(sim_cir)
+
+        sim_lgm = simulate_market(ir_model=lgm, maturity_yrs=3.0, n_steps=6, n_paths=8)
+        deep_itm = SwaptionTrade("sw-itm", 100.0, 1.0, 1.0, -0.50, is_payer=True)
+        deep_otm = SwaptionTrade("sw-otm", 100.0, 1.0, 1.0, 0.90, is_payer=True)
+        itm_vals = deep_itm.value_paths(sim_lgm)
+        self.assertTrue(np.all(itm_vals[:, :3] > 0.0))
+        np.testing.assert_allclose(itm_vals[:, 3:], 0.0)
+        np.testing.assert_allclose(deep_otm.value_paths(sim_lgm), 0.0)
+
+        # Inflation trades with off-grid observation interpolation and custom InflationModel
+        sim_black = simulate_market(
+            inflation_model=_black_inflation_model(),
+            maturity_yrs=2.0,
+            n_steps=4,
+            n_paths=8,
+        )
+        yoy_offgrid = YearOnYearInflationSwapTrade(
+            "yoy-off", 100.0, 0.02, [0.75, 1.75]
+        )
+        self.assertEqual(yoy_offgrid.value_paths(sim_black).shape, (8, 5))
+
+        class MinimalInflation(InflationModel):
+            @property
+            def model_name(self) -> str:
+                return "minimal_inf"
+
+            @property
+            def base_cpi(self) -> float:
+                return 100.0
+
+            def forward_cpi(self, maturity_yrs: float) -> float:
+                return 100.0 * float(np.exp(0.02 * maturity_yrs))
+
+            def zero_coupon_inflation_swap_rate(self, maturity_yrs: float) -> float:
+                return float(np.exp(0.02) - 1.0)
+
+            def simulate_paths(
+                self, maturity_yrs: float, n_paths: int, n_steps: int, *args: typing.Any, **kwargs: typing.Any
+            ) -> typing.Any:
+                raise NotImplementedError
+
+        sim_min = MarketSimulation(
+            times_yrs=times,
+            n_paths=4,
+            inflation_model=MinimalInflation(),
+            cpi_index_paths=np.full((4, 3), 102.0),
+        )
+        with self.assertRaises(TypeError):
+            ZeroCouponInflationSwapTrade("z-err", 100.0, 0.02, 1.0).value_paths(sim_min)
+
+        class NominalRealBlackLike(MinimalInflation):
+            def interpolate_nominal_df(self, t: float) -> float:
+                return float(np.exp(-0.03 * t))
+
+        sim_min_2 = MarketSimulation(
+            times_yrs=times,
+            n_paths=4,
+            inflation_model=NominalRealBlackLike(),
+            cpi_index_paths=np.full((4, 3), 102.0),
+        )
+        with self.assertRaises(TypeError):
+            ZeroCouponInflationSwapTrade("z-err2", 100.0, 0.02, 1.0).value_paths(
+                sim_min_2
+            )
+
+        # CPIOptionTrade zero-variance path for custom InflationModel (Monkeypatched bonds)
+        sim_jy_short = simulate_market(
+            inflation_model=jy, maturity_yrs=1.0, n_steps=2, n_paths=4
+        )
+        sim_custom_cpi = MarketSimulation(
+            times_yrs=sim_jy_short.times_yrs,
+            n_paths=4,
+            inflation_model=MinimalInflation(),
+            cpi_index_paths=sim_jy_short.cpi_index_paths,
+        )
+        with self.assertRaises(TypeError):
+            CPIOptionTrade("cpi-err", 100.0, 0.01, 1.0).value_paths(sim_custom_cpi)

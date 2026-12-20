@@ -13,7 +13,7 @@ from ..models.inflation.jarrow_yildirim import JarrowYildirimModel
 from ..models.ir.hull_white import HullWhite1FModel
 from ..models.ir.lgm import LGMModel
 from ..qmc import RandomSequenceType
-from .common import OptionType, PricingResult
+from .common import OptionType, PricingResult, _resolve_option_type
 
 
 def benchmark_price_zero_coupon_inflation_swap(
@@ -500,25 +500,7 @@ def benchmark_price_consumer_price_index_option(
         msg = f"model must be an InflationModel, got {type(model).__name__}"
         raise TypeError(msg)
 
-    if isinstance(option_type, str):
-        try:
-            resolved = OptionType(option_type.strip().lower())
-        except ValueError:
-            msg = (
-                f"option_type must be OptionType.CALL, OptionType.PUT, "
-                f"'call', or 'put', got {option_type!r}"
-            )
-            raise ValueError(msg) from None
-    elif isinstance(option_type, OptionType):
-        resolved = option_type
-    else:
-        msg = (
-            f"option_type must be an OptionType or str, "
-            f"got {type(option_type).__name__}"
-        )
-        raise TypeError(msg)
-
-    is_call = resolved is OptionType.CALL
+    is_call = _resolve_option_type(option_type)
     k_comp = (1.0 + strike_rate_ann) ** maturity_yrs
     forward_cpi_val = model.forward_cpi(maturity_yrs)
     fwd_ratio = forward_cpi_val / model.base_cpi
@@ -535,7 +517,7 @@ def benchmark_price_consumer_price_index_option(
     if isinstance(model, JarrowYildirimModel):
         p_nom = float(model.nominal_ir_model.interpolate_discount_factor(maturity_yrs))
         tot_var = model.total_variance_at(maturity_yrs)
-        total_std = np.sqrt(max(tot_var, 1e-16))
+        total_std = np.sqrt(max(tot_var, 0.0))
 
         if total_std < 1e-12:
             intrinsic = (
@@ -629,12 +611,7 @@ def price_consumer_price_index_option(
     if n_paths is None:
         return ana_res
 
-    if isinstance(option_type, str):
-        resolved = OptionType(option_type.strip().lower())
-    else:
-        resolved = option_type
-
-    is_call = resolved is OptionType.CALL
+    is_call = _resolve_option_type(option_type)
     k_comp = (1.0 + strike_rate_ann) ** maturity_yrs
 
     sim_res = model.simulate_paths(

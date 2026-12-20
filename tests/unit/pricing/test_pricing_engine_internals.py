@@ -1,12 +1,19 @@
 """Tests for internal pricing engine helper routines, validation, and error branches."""
 
+import importlib
 import typing
 import unittest
 
 import numpy as np
 
-from xvasim.models.base import FXModel
-from xvasim.models.fx.garman_kohlhagen import GarmanKohlhagenFXModel
+import xvasim
+import xvasim.pricing as xvasim_pricing
+from xvasim.models.base import FXModel, InflationModel, InterestRateModel
+from xvasim.models.fx.garman_kohlhagen import (
+    GarmanKohlhagenFXModel,
+    GarmanKohlhagenFXParams,
+)
+from xvasim.models.fx.heston import HestonFXParams
 from xvasim.models.fx.two_currency import TwoCurrencyFXModel
 from xvasim.models.inflation.black_inflation import BlackInflationModel
 from xvasim.models.inflation.jarrow_yildirim import JarrowYildirimModel
@@ -19,9 +26,11 @@ from xvasim.pricing import (
     benchmark_price_foreign_exchange_forward,
     benchmark_price_foreign_exchange_option,
     benchmark_price_interest_rate_swap,
+    benchmark_price_year_on_year_inflation_swap,
     benchmark_price_zero_coupon_inflation_swap,
     price_consumer_price_index_option,
     price_cross_currency_swap,
+    price_digital_option,
     price_foreign_exchange_forward,
     price_foreign_exchange_option,
     price_interest_rate_swap,
@@ -33,6 +42,9 @@ from xvasim.pricing.common import (
     _compute_zeta,
     _discount_path,
     _instantaneous_forward,
+    _resolve_fx_model,
+    _resolve_option_type,
+    _resolve_payoff_type,
 )
 
 
@@ -518,6 +530,208 @@ class TestPricingEngineInternals(unittest.TestCase):
             dummy, strike=1.15, maturity_yrs=1.0, notional=1.0, n_paths=20
         )
         self.assertIn("price", opt)
+
+    def test_modularization_boundary_and_exports(self) -> None:
+        """Verify xvasim.pricing modularization exports and absence of legacy module."""
+        with self.assertRaises(ModuleNotFoundError):
+            importlib.import_module("xvasim.pricing_engine")
+
+        self.assertEqual(xvasim_pricing.__all__, sorted(xvasim_pricing.__all__))
+        self.assertEqual(len(xvasim.__all__), len(set(xvasim.__all__)))
+        for sym in xvasim_pricing.__all__:
+            self.assertTrue(
+                hasattr(xvasim, sym),
+                f"xvasim missing re-exported pricing symbol {sym!r}",
+            )
+            self.assertIn(sym, xvasim.__all__)
+
+    def test_common_resolution_and_zeta_edge_cases(self) -> None:
+        """Cover _resolve_fx_model, _resolve_payoff_type, _resolve_option_type, _compute_zeta."""
+        gk_params = GarmanKohlhagenFXParams(
+            spot_fx=1.15,
+            fx_vol_ann=0.12,
+            domestic_rate_ann=0.03,
+            foreign_rate_ann=0.015,
+        )
+        heston_params = HestonFXParams(
+            spot_fx=1.15,
+            v_0=0.04,
+            kappa_ann=1.5,
+            theta_ann=0.04,
+            sigma_v_ann=0.2,
+            rho=-0.4,
+            domestic_rate_ann=0.03,
+            foreign_rate_ann=0.015,
+        )
+        self.assertIsInstance(
+            _resolve_fx_model(params=gk_params), GarmanKohlhagenFXModel
+        )
+        self.assertEqual(_resolve_fx_model(params=heston_params).spot_fx, 1.15)
+        with self.assertRaises(ValueError):
+            _resolve_fx_model()
+        with self.assertRaises(TypeError):
+            _resolve_fx_model(model="invalid")  # type: ignore[arg-type]
+
+        self.assertTrue(_resolve_payoff_type("cash"))
+        self.assertFalse(_resolve_payoff_type("asset"))
+        with self.assertRaises(TypeError):
+            _resolve_payoff_type(123)  # type: ignore[arg-type]
+
+        self.assertTrue(_resolve_option_type(OptionType.CALL))
+        self.assertFalse(_resolve_option_type("put"))
+        with self.assertRaises(ValueError):
+            _resolve_option_type("invalid")
+        with self.assertRaises(TypeError):
+            _resolve_option_type(123)  # type: ignore[arg-type]
+
+        # Duplicate grid breakpoint (ds <= 0), t beyond grid, and kappa == 0
+        grid = np.array([1.0, 1.0, 3.0], dtype=np.float64)
+        vals = np.array([0.01, 0.01, 0.02], dtype=np.float64)
+        zeta_zero_k = _compute_zeta(5.0, grid, vals, 0.0)
+        self.assertAlmostEqual(zeta_zero_k, 0.01**2 * 1.0 + 0.02**2 * 2.0, places=12)
+
+    def test_digital_option_two_currency_mc(self) -> None:
+        """Cover price_digital_option TwoCurrencyFXModel Monte Carlo branch."""
+        res = price_digital_option(
+            model=self.two_curr_model,
+            strike=1.15,
+            maturity_yrs=1.0,
+            notional=1000.0,
+            option_type="call",
+            payoff_type="cash",
+            cash_amount=1.0,
+            n_paths=64,
+            n_steps=20,
+            seed=42,
+        )
+        self.assertIn("price", res)
+        self.assertIn("analytical_benchmark_price", res)
+        self.assertGreater(float(res["price"]), 0.0)
+
+    def test_xccy_generic_fx_model_duck_typing_and_type_error(self) -> None:
+        """Cover generic FXModel with domestic/foreign IR models and invalid model error."""
+
+        class GenericTwoCurrencyFX(FXModel):
+            def __init__(
+                self, dom_ir: InterestRateModel, for_ir: InterestRateModel
+            ) -> None:
+                self.domestic_ir_model = dom_ir
+                self.foreign_ir_model = for_ir
+
+            @property
+            def model_name(self) -> str:
+                return "generic_two_ccy"
+
+            @property
+            def spot_fx(self) -> float:
+                return 1.15
+
+            def domestic_discount_factor(self, t: float | np.ndarray) -> np.ndarray:
+                return self.domestic_ir_model.interpolate_discount_factor(t)
+
+            def foreign_discount_factor(self, t: float | np.ndarray) -> np.ndarray:
+                return self.foreign_ir_model.interpolate_discount_factor(t)
+
+            def simulate_paths(
+                self, maturity_yrs: float, n_paths: int, n_steps: int, *args: typing.Any, **kwargs: typing.Any
+            ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+                times = np.linspace(0.0, maturity_yrs, n_steps + 1)
+                x_d = self.domestic_ir_model.simulate_paths(times, n_paths, seed=1)
+                x_f = self.foreign_ir_model.simulate_paths(times, n_paths, seed=2)
+                fx = np.full((n_paths, n_steps + 1), 1.15, dtype=np.float64)
+                return times, x_d, x_f, fx
+
+        generic_fx = GenericTwoCurrencyFX(
+            self.two_curr_model.domestic_ir_model,
+            self.two_curr_model.foreign_ir_model,
+        )
+        bm = price_cross_currency_swap(
+            model=generic_fx,
+            tenor_yrs=2.0,
+            domestic_rate_ann=0.03,
+            n_paths=None,
+        )
+        self.assertIn("price", bm)
+
+        with self.assertRaises(TypeError):
+            price_cross_currency_swap(
+                model=self.gk_model,
+                tenor_yrs=2.0,
+                domestic_rate_ann=0.03,
+                n_paths=None,
+            )
+
+    def test_custom_inflation_model_and_zero_variance_jy_cpi(self) -> None:
+        """Cover generic InflationModel fallbacks and zero-variance JY CPI option."""
+
+        class CustomInflationModel(InflationModel):
+            @property
+            def model_name(self) -> str:
+                return "custom_inflation"
+
+            @property
+            def base_cpi(self) -> float:
+                return 100.0
+
+            def forward_cpi(self, maturity_yrs: float) -> float:
+                return 100.0 * float(np.exp(0.025 * maturity_yrs))
+
+            def zero_coupon_inflation_swap_rate(self, maturity_yrs: float) -> float:
+                return float(np.exp(0.025) - 1.0)
+
+            def simulate_paths(
+                self, maturity_yrs: float, n_paths: int, n_steps: int, *args: typing.Any, **kwargs: typing.Any
+            ) -> typing.Any:
+                raise NotImplementedError
+
+        custom_inf = CustomInflationModel()
+        res_zcis = benchmark_price_zero_coupon_inflation_swap(
+            custom_inf, strike_rate_ann=0.02, maturity_yrs=2.0
+        )
+        self.assertGreater(res_zcis["price"], 0.0)
+
+        res_yoy = benchmark_price_year_on_year_inflation_swap(
+            custom_inf, fixed_rate_ann=0.02, payment_times_yrs=[1.0, 2.0]
+        )
+        self.assertGreater(res_yoy["price"], 0.0)
+
+        res_cpi_call = benchmark_price_consumer_price_index_option(
+            custom_inf, strike_rate_ann=0.01, maturity_yrs=2.0, option_type="call"
+        )
+        self.assertGreater(res_cpi_call["price"], 0.0)
+        res_cpi_put = benchmark_price_consumer_price_index_option(
+            custom_inf, strike_rate_ann=0.04, maturity_yrs=2.0, option_type="put"
+        )
+        self.assertGreater(res_cpi_put["price"], 0.0)
+
+        # Strictly zero-variance JY model (zero IR vols + zero CPI vol)
+        nom_hw_0 = HullWhite1FModel(
+            a_ann=0.03,
+            sigma_ann=0.0,
+            discount_curve_yrs=self.tenors,
+            discount_factors=self.dfs_dom,
+        )
+        real_hw_0 = HullWhite1FModel(
+            a_ann=0.02,
+            sigma_ann=0.0,
+            discount_curve_yrs=self.tenors,
+            discount_factors=self.dfs_for,
+        )
+        jy_det = JarrowYildirimModel(
+            nominal_ir_model=nom_hw_0,
+            real_ir_model=real_hw_0,
+            base_cpi=100.0,
+            cpi_vol_ann=0.0,
+            correlation_matrix=np.eye(3),
+        )
+        det_call = benchmark_price_consumer_price_index_option(
+            jy_det, strike_rate_ann=0.005, maturity_yrs=1.0, option_type="call"
+        )
+        self.assertGreater(det_call["price"], 0.0)
+        det_put = benchmark_price_consumer_price_index_option(
+            jy_det, strike_rate_ann=0.05, maturity_yrs=1.0, option_type="put"
+        )
+        self.assertGreater(det_put["price"], 0.0)
 
 
 if __name__ == "__main__":

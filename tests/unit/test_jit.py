@@ -1,5 +1,9 @@
 """Tests for Numba JIT kernels and numerical simulation routines."""
 
+import json
+import os
+import subprocess
+import sys
 import unittest
 
 import numpy as np
@@ -352,6 +356,50 @@ class TestJITKernels(unittest.TestCase):
             ),
             1e12,
         )
+
+    def test_numba_disabled_subprocess_parity(self) -> None:
+        """Verify NUMBA_DISABLE_JIT=1 pure-Python mode matches compiled kernels."""
+        tenors = np.array([0.0, 1.0, 2.0, 5.0], dtype=np.float64)
+        compiled_surv = cir_survival_probability_kernel(tenors, 0.5, 0.03, 0.10, 0.02)
+
+        dt_vec = np.full(4, 0.25, dtype=np.float64)
+        dw = np.array([[0.1, -0.2, 0.05, 0.15]], dtype=np.float64)
+        compiled_cir = cir_simulate_paths_kernel(
+            1, 4, dt_vec, 0.2, 0.03, 0.08, 0.025, dw
+        )
+        compiled_df = discount_path_kernel(
+            np.linspace(0.0, 1.0, 5, dtype=np.float64), compiled_cir
+        )
+
+        env = dict(os.environ)
+        env["NUMBA_DISABLE_JIT"] = "1"
+        script = (
+            "import json, numpy as np; "
+            "from xvasim.jit import ("
+            "is_numba_available, cir_survival_probability_kernel, "
+            "cir_simulate_paths_kernel, discount_path_kernel); "
+            "tenors = np.array([0.0, 1.0, 2.0, 5.0]); "
+            "surv = cir_survival_probability_kernel(tenors, 0.5, 0.03, 0.10, 0.02); "
+            "dt_vec = np.full(4, 0.25); "
+            "dw = np.array([[0.1, -0.2, 0.05, 0.15]]); "
+            "cir = cir_simulate_paths_kernel(1, 4, dt_vec, 0.2, 0.03, 0.08, 0.025, dw); "
+            "dfs = discount_path_kernel(np.linspace(0.0, 1.0, 5), cir); "
+            "print(json.dumps({'avail': is_numba_available(), "
+            "'surv': surv.tolist(), 'cir': cir.tolist(), 'dfs': dfs.tolist()}))"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        payload = json.loads(proc.stdout.strip())
+        # Numba still reports available, while NUMBA_DISABLE_JIT runs Python bytecode.
+        self.assertIsInstance(payload["avail"], bool)
+        np.testing.assert_allclose(payload["surv"], compiled_surv, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(payload["cir"], compiled_cir, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(payload["dfs"], compiled_df, rtol=1e-12, atol=1e-12)
 
 
 if __name__ == "__main__":

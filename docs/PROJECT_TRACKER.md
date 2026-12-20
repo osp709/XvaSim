@@ -7,8 +7,8 @@ Concise status ledger for `XvaSim`. Update when work lands and verified quality 
 | Item | Value |
 | :--- | :--- |
 | Version | `0.1.0` (`pyproject.toml`, Python `>= 3.14`) |
-| Tests | 547 passing (`pytest` & `unittest`) |
-| Coverage | 97.6% (branch enabled; floor `95.0%`) |
+| Tests | 555 passing (`pytest` & `unittest`) |
+| Coverage | 98.7% (branch enabled; floor `95.0%`) |
 | Ruff / Pyrefly | Clean (0 errors) |
 | Last Verified | 2026-12-20 |
 
@@ -34,11 +34,11 @@ Concise status ledger for `XvaSim`. Update when work lands and verified quality 
 | 2026-11-01 | `fbdab78`, `4e1ac57` | Extended `CSA` (`reinvestment_rate_ann`, `im_segregated`); `TwoFactorLGM` (`G2++` equal-$\kappa$ model). |
 | 2026-11-27 | `7f2428d` | Full-Hessian `Dual2` & multi-asset AD Greeks across FX, IR, and Inflation trades. |
 | 2026-12-20 | `2814e9a` | Multi-asset IR + Inflation `Portfolio`/`MarketSimulation`; `HestonFXModel.conditional_option_price` in `Portfolio`; `tests/external_benchmarks/` (Andersen 2008, Reiswich & Wystup 2010, Brigo & Mercurio / QuantLib, Jarrow-Yildirim 2003, ORE Examples 10/13). |
-| 2026-12-20 | — | Modularized `pricing_engine.py` into `src/xvasim/pricing/` subpackage (`common`, `calibration`, `fx`, `inflation`, `ir`, `bermudan`, `credit`, `cross_currency`). |
+| 2026-12-20 | — | Modularized `pricing_engine.py` into `src/xvasim/pricing/` subpackage (`common`, `calibration`, `fx`, `inflation`, `ir`, `bermudan`, `credit`, `cross_currency`); tightened FX/inflation fallbacks and expanded fallback/boundary test coverage (98.7%). |
 
 ## Active Focus
 
-- Raise branch/statement coverage on the lowest-margin pricing submodules (`pricing/common.py` 93.3%, `pricing/fx.py` 93.7%) and `portfolio.py` (96.4%).
+- Address remaining Pyrefly warning debt (`0 errors`, suppressed/warning cleanup) and Heston calibration/Fourier performance profiling.
 
 ## Related Docs
 

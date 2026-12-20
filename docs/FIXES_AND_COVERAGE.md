@@ -25,7 +25,8 @@ Log of applied fixes and the current test-coverage picture. Regenerate the cover
 | 2026-10-31 | — | European swaption benchmark quadrature fix: `benchmark_price_swaption` used 32-node 2D Gauss-Hermite over the bivariate-Gaussian `(x(T_0), I)` state, which integrated across the exercise-boundary kink on the payoff and read ~1.1% high on every case (e.g. ATM 1y×2y = 5.931478 vs. the exact 5.864166). Replaced it with the exact conditional-discount 1D integrand `P(0,T_0)e^{-slope·x+cond/2-ψ₂/2}(±V(T_0,x))^{+}` with Gauss-Legendre panels split at the `_first_sign_change` boundary (shared with the Bermudan machinery), plus a deterministic zero-variance fallback. Verified against an independent 400k-node grid (relative error ≤1e-9 over 72 expiry/tenor/strike/direction combinations) and against 60k-path Sobol MC (t = 0.35); the European benchmark now reproduces the single-exercise Bermudan to ~1e-10. Added regression pins, a no-interior-boundary test and a zero-volatility test. | `pricing_engine.py`, `tests/unit/pricing/test_swaption.py`, `README.md`, `AGENTS.md`, `docs/PROJECT_TRACKER.md` | 456/456 tests, coverage 97.3%, Ruff clean, Pyrefly 0 errors |
 | 2026-10-31 | — | FX option smile & RR/BF calibration: added `convert_rr_bf_to_strikes_and_vols` (converts market 25-delta and optional 10-delta Risk Reversal and Butterfly quotes to strikes, vols, and Black-Scholes market prices under forward/spot delta and ATM-forward/DNS conventions with discount curves); `malz_delta_smile` (evaluates Malz (1997) continuous delta smile using exact 3-point quadratic or 5-point quartic interpolation); `HestonFXModel.calibrate_to_rr_bf` (calibrates Heston stochastic volatility parameters to match option smiles using Vega-weighted loss with fixed or free mean-reversion kappa); `FXModel.calibrate_to_rr_bf` base contract; and generic `calibrate_fx_model_to_rr_bf` in `pricing_engine.py` dispatching across Heston and Garman-Kohlhagen. Full package exports, 13 new unit tests with validation error, convention, and multi-tenor coverage. | `models/fx/heston.py`, `models/base.py`, `models/fx/__init__.py`, `models/__init__.py`, `pricing_engine.py`, `__init__.py`, `tests/unit/pricing/test_rr_bf_calibration.py`, `README.md`, `AGENTS.md`, `docs/PROJECT_TRACKER.md` | 469/469 tests, coverage 97.3%, Ruff clean, Pyrefly 0 errors |
 | 2026-11-01 | — | Extended CSA modelling: added collateral reinvestment (`CSA.reinvestment_rate_ann`) and initial-margin segregation (`CSA.im_segregated`) to the full CSA/XVA stack. Rehypothecation reinvests collateral balances at the annualised rate, superseding the collateral remuneration rate in the COLVA leg (`compute_colva` / `compute_total_xva` `collateral_reinvestment_rate_ann`). Segregation excludes posted initial margin from CSA collateral netting, so the unnetted exposure is carried by the funding/IM stack (MVA); `compute_portfolio_xva` resolves the reinvestment rate from the portfolio CSA and applies the segregation adjustment to the collateralized exposure used in the XVA ledger. Unit + integration tests added; full suite 474/474 passing, coverage 97.3%, Ruff clean, Pyrefly 0 errors. | `portfolio.py`, `cva_engine.py`, `tests/unit/portfolio/test_portfolio.py`, `tests/unit/cva/test_cva_engine.py`, `tests/integration/test_portfolio_xva_pipeline.py`, `README.md`, `AGENTS.md`, `docs/PROJECT_TRACKER.md` | 474/474 tests, coverage 97.3%, Ruff clean, Pyrefly 0 errors |
-| 2026-11-01 | — | Two-factor Gaussian IR / multi-currency LGM extension: added `TwoFactorLGM` + `TwoFactorLGMParams` (registry keys `two_factor_lgm`, `two_factor_gaussian`) combining two independent Gaussian factors that share mean-reversion speed $\kappa_{\text{ann}}$ into the combined state $x = x_1 + x_2$ with accumulated variance $\zeta(t) = \zeta_1(t) + \zeta_2(t)$ (equivalently effective volatility $\sigma_{\text{eff}}(t) = \sqrt{\sigma_1^2(t) + \sigma_2^2(t)}$ on the shared piecewise-constant volatility grid); all inherited LGM analytic machinery (bonds, accumulated variance, swaption normal prices, path simulation) applies to the combined state. Unit tests added (9 new) covering init contracts, summed-$\zeta$ additivity, reduce-to-single-factor equivalence, swaption pricing, short rate / ZCB, and path simulation; registry expectations and package exports updated. | `models/ir/two_factor_lgm.py`, `models/ir/__init__.py`, `models/__init__.py`, `xvasim/__init__.py`, `tests/unit/models/ir/test_two_factor_lgm.py`, `tests/unit/models/test_registry.py`, `README.md`, `AGENTS.md`, `docs/PROJECT_TRACKER.md` | 483/483 tests, coverage 97.3%, Ruff clean, Pyrefly 0 errors |
+| 2026-11-01 | `4e1ac57` | Two-factor Gaussian IR / multi-currency LGM extension: added `TwoFactorLGM` + `TwoFactorLGMParams` (registry keys `two_factor_lgm`, `two_factor_gaussian`) combining two independent Gaussian factors that share mean-reversion speed $\kappa_{\text{ann}}$ into the combined state $x = x_1 + x_2$ with accumulated variance $\zeta(t) = \zeta_1(t) + \zeta_2(t)$ (equivalently effective volatility $\sigma_{\text{eff}}(t) = \sqrt{\sigma_1^2(t) + \sigma_2^2(t)}$ on the shared piecewise-constant volatility grid); all inherited LGM analytic machinery (bonds, accumulated variance, swaption normal prices, path simulation) applies to the combined state. Unit tests added (9 new) covering init contracts, summed-$\zeta$ additivity, reduce-to-single-factor equivalence, swaption pricing, short rate / ZCB, and path simulation; registry expectations and package exports updated. | `models/ir/two_factor_lgm.py`, `models/ir/__init__.py`, `models/__init__.py`, `xvasim/__init__.py`, `tests/unit/models/ir/test_two_factor_lgm.py`, `tests/unit/models/test_registry.py`, `README.md`, `AGENTS.md`, `docs/PROJECT_TRACKER.md` | 483/483 tests, coverage 97.3%, Ruff clean, Pyrefly 0 errors |
+| 2026-11-27 | — | Multi-asset & full-Hessian AD Greeks: upgraded `Dual2` to compute full symmetric Hessian matrices (diagonal higher-order terms + off-diagonal cross-gammas such as `vanna`, `volga`, `convexity`, and rate-vol cross-gammas) and extended `compute_greeks` to IR (`ForwardRateAgreementTrade`, `InterestRateSwapTrade`, `SwaptionTrade`) and Inflation (`ZeroCouponInflationSwapTrade`, `YearOnYearInflationSwapTrade`, `CPIOptionTrade`) derivatives, including exact distributional boundary-movement Hessians for LGM swaptions, curve-less Vasicek/CIR short-rate seeds, and pathwise QMC `monte_carlo` Greeks for `BlackInflationModel`. Added `GreeksResult.cross_gamma`, `sensitivities`, `hessian`, and multi-asset properties; added 16 new unit/benchmark tests. | `greeks.py`, `__init__.py`, `tests/unit/greeks/test_greeks.py`, `tests/unit/greeks/test_greeks_multi_asset.py`, `tests/benchmarks/test_greeks_autodiff.py`, `README.md`, `AGENTS.md`, `docs/PROJECT_TRACKER.md` | 499/499 tests, coverage 97.3%, Ruff clean, Pyrefly 0 errors |
 
 ### Known & Intended Behavior Notes
 
@@ -35,9 +36,9 @@ Log of applied fixes and the current test-coverage picture. Regenerate the cover
 
 ## Test Coverage
 
-### Current Snapshot (measured 2026-11-01)
+### Current Snapshot (measured 2026-11-27)
 
-- Total statements: 4,846; covered: 4,750; missing: 96.
+- Total statements: 5,666; covered: 5,554; missing: 112 (branches: 1,352, partial: 77).
 - **Overall coverage: 97.3%** (requirement: `fail_under = 95.0`).
 - Branch coverage enabled; both pytest and unittest runners pass.
 
@@ -48,7 +49,7 @@ Log of applied fixes and the current test-coverage picture. Regenerate the cover
 | `xvasim/__init__.py` | 100.0% | — |
 | `xvasim/backend.py` | 98.4% | 392, 534; branch 502->505, 822->exit |
 | `xvasim/cva_engine.py` | 99.0% | 387, 1043 |
-| `xvasim/greeks.py` | 95.0% | 75, 140, 149, 160, 169, 301, 386, 394, 399, 516, 545, 588->579, 611-612, 749, 802-803; branch 588->579 |
+| `xvasim/greeks.py` | 96.1% | 343, 414, 423, 459, 623, 712, 720, 725, 744, 770-771, 887, 916, 946-947, 995, 997, 1116, 1140, 1309, 1407, 1431-1435, 1452-1456, 1480->1484, 1489->1493, 1537, 1830->1816, 1857-1858, 1905-1906, 1908-1909, 2301-2302 |
 | `xvasim/jit.py` | 95.4% | 108-109, 116-117, 148, 158 |
 | `xvasim/models/__init__.py` | 100.0% | — |
 | `xvasim/models/base.py` | 100.0% | — |
@@ -69,19 +70,19 @@ Log of applied fixes and the current test-coverage picture. Regenerate the cover
 | `xvasim/models/ir/vasicek.py` | 100.0% | — |
 | `xvasim/models/registry.py` | 100.0% | — |
 | `xvasim/portfolio.py` | 94.3% | 100, 105, 110, 123, 137-138, 375-377, 535, 720-724, 732, 750-751, 950-951 |
-| `xvasim/pricing_engine.py` | 96.7% | 257, 263, 346-347, 750-752, 841, 1080, 1310-1320, 1336, 1363-1364, 1371->1374, 1392-1393, 1410-1414, 1453-1456, 1673, 1944-1949, 1970-1978, 3409, 3419->3421, 3561, 3685->3687, 3786, 4427-4438 |
+| `xvasim/pricing_engine.py` | 96.9% | 257, 263, 346-347, 750-752, 841, 1080, 1310-1320, 1336, 1363-1364, 1371->1374, 1392-1393, 1410-1414, 1456, 1673, 1944-1949, 1970-1978, 3409, 3419->3421, 3561, 3685->3687, 3786, 4427-4438 |
 | `xvasim/qmc.py` | 99.0% | branch 585->588; 622 |
 | `xvasim/utils.py` | 100.0% | — |
-| **TOTAL** | **97.3%** | **96 statements/branches** |
+| **TOTAL** | **97.3%** | **112 statements, 77 branches** |
 
 ### Modules Needing Attention
 
 The lowest covered modules are the natural targets for the next coverage increase:
 
-- `xvasim/portfolio.py` (94.1%) — unreachable Protocol/property stubs, defensive branches (non-`str` `trade_id`, `netting=False` empty portfolios, horizon/misaligned-credit argument guards, trade shape mismatch).
-- `xvasim/jit.py` (95.4%) — pure-Python fallback paths (`108-109, 116-117`) and dispatch branches (`148, 158`).
+- `xvasim/portfolio.py` (94.3%) — unreachable Protocol/property stubs, defensive branches (non-`str` `trade_id`, `netting=False` empty portfolios, horizon/misaligned-credit argument guards, trade shape mismatch).
 - `xvasim/models/credit/cir.py` (95.3%) — validation error branches at `165-166`.
-- `xvasim/greeks.py` (95.0%) — error/rejection branches (`516, 545, 611-612`), scalar-`Dual2` division (`140, 149`), plain-array `sqrt`/`norm_cdf` branches (`169, 386, 394, 399`), `Dual.__sub__`/`__rmul__` reverse operators (`75, 160`), and `std_error` property branches (`802-803`).
+- `xvasim/jit.py` (95.4%) — pure-Python fallback paths (`108-109, 116-117`) and dispatch branches (`148, 158`).
+- `xvasim/greeks.py` (96.1%) — remaining scalar/array fallback branches and degenerate boundary edge cases.
 
 ### How to Measure Coverage
 

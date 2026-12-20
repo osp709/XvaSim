@@ -9,11 +9,11 @@ Living status used by human and AI contributors to keep the project's progress v
 | Branch | `main` (in sync with `origin/main`) |
 | Package version | 0.1.0 |
 | Python | 3.14 (repo requires `>=3.14`) |
-| Tests | 483 passing (pytest), dual-runner compatible (unittest) |
+| Tests | 499 passing (pytest), dual-runner compatible (unittest) |
 | Coverage | 97.3% (floor: 95.0%) |
 | Ruff lint | clean |
 | Pyrefly type check | clean (0 errors) |
-| Last audit | 2026-11-01 |
+| Last audit | 2026-11-27 |
 
 ## Status Legend
 
@@ -44,6 +44,7 @@ Living status used by human and AI contributors to keep the project's progress v
 - **COLVA & CSA collateral** — `CSA` collateral specification (`threshold_recv`/`threshold_post`/`mta`/`independent_amount`) and `compute_collateral_balance` in `portfolio.py`; `compute_colva` (funding/remuneration legs) in `cva_engine.py`; `compute_total_xva` and `compute_portfolio_xva` extended with a collateralized exposure and COLVA; `PortfolioExposureResult` gains `collateral_balance`/`collateralized_exposure`/`collateralized_negative_exposure`.
 - **Bermudan swaption & exercise-boundary pricing** — `price_bermudan_swaption` / `benchmark_price_bermudan_swaption` in `pricing_engine.py`. Exact LGM benchmark by local rolling `T`-forward-measure state-space backward induction (Gaussian-smoother continuation, kink-aware final quadrature) returning the optimal exercise boundary per date (`exercise_boundary_state`); model-agnostic Longstaff-Schwartz least-squares Monte Carlo with cross-fitted (out-of-sample) policy valuation as a genuine lower bound; `n_paths=None` returns the exact value. The same kink-aware conditional-discount quadrature was applied to `benchmark_price_swaption`, fixing a ~1.1% high bias from integrating across the exercise kink with 2D Gauss-Hermite; the European benchmark now reproduces the single-exercise Bermudan to ~1e-10 relative.
 - **FX option smile & RR/BF calibration** — Market quote conversion (`convert_rr_bf_to_strikes_and_vols`), continuous Malz (1997) delta-smile interpolation (`malz_delta_smile`), Heston FX stochastic volatility calibration (`HestonFXModel.calibrate_to_rr_bf`), abstract contract (`FXModel.calibrate_to_rr_bf`), and generic dispatcher (`calibrate_fx_model_to_rr_bf`) in the pricing engine. Supports 25-delta and 10-delta quotes, forward-delta and spot-delta conventions, ATM-forward and delta-neutral straddle (DNS) strike conventions, and discount curve interpolation.
+- **Multi-asset & full-Hessian AD Greeks** — Upgraded `Dual2` to compute full symmetric Hessian matrices (diagonal higher-order sensitivities such as `volga` and `convexity`, plus off-diagonal cross-gammas such as `vanna` and rate-vol cross-gammas) and extended `compute_greeks` to IR (`ForwardRateAgreementTrade`, `InterestRateSwapTrade`, `SwaptionTrade`) and Inflation (`ZeroCouponInflationSwapTrade`, `YearOnYearInflationSwapTrade`, `CPIOptionTrade`) derivatives, including exact distributional boundary-movement Hessians for LGM swaptions and pathwise MC for `BlackInflationModel`.
 
 ---
 
@@ -105,15 +106,15 @@ Living status used by human and AI contributors to keep the project's progress v
 - [x] Two-factor Gaussian IR / multi-currency LGM extension: `TwoFactorLGM` + `TwoFactorLGMParams` (registry keys `two_factor_lgm`, `two_factor_gaussian`) combining two independent Gaussian factors sharing κ into the combined state $x = x_1 + x_2$ with $\zeta(t) = \zeta_1(t) + \zeta_2(t)$.
 
 ### Greeks & Sensitivities
-- [x] NumPy forward-mode AD engine: `Dual` (first order) and `Dual2` (second order) with arithmetic, `exp`/`log`/`sqrt`/`erf`/`norm_cdf`/`relu`/`mean` operators.
-- [x] `compute_greeks(trade, fx_model, ...)` returning `GreeksResult` (delta, gamma, vega, rho_domestic, rho_foreign) for FX forwards/options.
-- [x] Methods: `autodiff`/`closed_form` (analytical AD) and `monte_carlo` (pathwise AD over frozen QMC draws with `std_error`).
-- [x] Per-model seed handling: `spot_fx`/`fx_vol_ann`/rate seeds where expressible; `rho=None` for Two-Currency and curve-discounting GK/Heston; `vega=None` for Heston; `gamma=None` for pathwise option Monte Carlo.
-- [x] Error contracts: Heston option closed-form `NotImplementedError`, Monte Carlo requires `GarmanKohlhagenFXModel`, unknown `method` raises `ValueError`.
-- [x] AD-vs-analytical Black-76 and AD-vs-finite-difference convergence benchmarks.
+- [x] NumPy forward-mode AD engine: `Dual` (first order) and `Dual2` (second order, diagonal and full symmetric Hessian matrix) with arithmetic, `exp`/`log`/`sqrt`/`erf`/`norm_cdf`/`relu`/`mean` operators.
+- [x] `compute_greeks(trade, model, ...)` returning `GreeksResult` (`sensitivities`, full `hessian`, `delta`/`gamma`/`vega`/`vanna`/`volga`/`rho`/`convexity`/`rho_nominal`/`rho_real`, `cross_gamma`) for FX, IR (`ForwardRateAgreementTrade`, `InterestRateSwapTrade`, `SwaptionTrade`), and Inflation (`ZeroCouponInflationSwapTrade`, `YearOnYearInflationSwapTrade`, `CPIOptionTrade`) trades.
+- [x] Methods: `autodiff`/`closed_form` (analytical/exact-quadrature AD, incl. LGM swaption boundary-movement Hessian and Vasicek/CIR short-rate parameters) and `monte_carlo` (pathwise AD over frozen QMC draws with `std_error` for `GarmanKohlhagenFXModel` and `BlackInflationModel`).
+- [x] Per-model seed handling: `spot_fx`/`fx_vol_ann`/rate seeds for FX; `rate_shift_ann`/`vol_shift_ann`/`kappa_ann` (LGM swaptions) or `r0_ann`/`kappa_ann`/`theta_ann`/`sigma_ann` (curve-less Vasicek/CIR) for IR; `nominal_rate_shift_ann`/`real_rate_shift_ann`/`cpi_vol_ann` for Inflation.
+- [x] Error contracts: Heston option closed-form `NotImplementedError`, FX MC requires `GarmanKohlhagenFXModel`, Inflation MC requires `BlackInflationModel`, IR MC and non-LGM swaptions raise `NotImplementedError`, unknown `method` raises `ValueError`.
+- [x] AD-vs-analytical Black-76 (incl. vanna & volga) and AD-vs-finite-difference convergence benchmarks (incl. LGM swaption and CPI option cross-gammas).
 
 ### Quality, Tests & Hygiene
-- [x] 483 tests across unit / integration / benchmarks; dual pytest + unittest.
+- [x] 499 tests across unit / integration / benchmarks; dual pytest + unittest.
 - [x] Analytical-vs-MC, path-convergence, and AD-vs-analytical/FD Greeks benchmarks.
 - [x] 97.3% coverage (above 95.0% floor).
 - [x] Git hygiene: `*.pyc`, `.coverage`, caches untracked and ignored.
@@ -125,22 +126,14 @@ Living status used by human and AI contributors to keep the project's progress v
 ### Backlog / Ideas
 - [x] Additional XVA metrics: collateral/FVA refinements (full CSA modelling with rehypothecation, initial-margin segregation) — landed via `CSA.reinvestment_rate_ann` and `CSA.im_segregated` (2026-11-01).
 - [x] Model: two-factor Gaussian IR / multi-currency LGM extension — landed via `TwoFactorLGM` / `TwoFactorLGMParams` with registry keys `two_factor_lgm`, `two_factor_gaussian` (2026-11-01).
-- [ ] Greeks for additional trade types (interest-rate/CPI derivatives) and higher-order / cross-gamma seeds beyond the `spot_fx` diagonal.
+- [x] Greeks for additional trade types (interest-rate/CPI derivatives) and higher-order / cross-gamma seeds beyond the `spot_fx` diagonal — landed with full-Hessian `Dual2` + IR (`ForwardRateAgreementTrade`, `InterestRateSwapTrade`, `SwaptionTrade`) and Inflation (`ZeroCouponInflationSwapTrade`, `YearOnYearInflationSwapTrade`, `CPIOptionTrade`) support (2026-11-27).
 
 ---
 
 ## Current Focus (In Progress)
 
-- Bermudan swaption & exercise-boundary pricing landed: `price_bermudan_swaption` / `benchmark_price_bermudan_swaption` in `pricing_engine.py` with exact LGM backward induction + `exercise_boundary_state`, model-agnostic cross-fitted LSM Monte Carlo, and `n_paths=None` exact return; 483 tests, coverage 97.3%, all gates green.
-- European swaption benchmark fixed: `benchmark_price_swaption` now conditions on the Gaussian state and integrates the exact conditional-discount integrand with a kink-aware Gauss-Legendre split at the exercise boundary, removing a ~1.1% high bias from the old 2D Gauss-Hermite rule; it reproduces the single-exercise Bermudan to ~1e-10.
-- COLVA & CSA collateral stable: `CSA` collateral specification + `compute_collateral_balance` in `portfolio.py`, `compute_colva` (funding/remuneration legs) in `cva_engine.py`, collateralized exposure and COLVA wired into `compute_total_xva`/`compute_portfolio_xva`.
-- Options, rates & FX expansion stable: interest-rate cap/floor (`price_cap_floor`), STIR interest-rate future (`price_stir_future`), FX digital option (`price_digital_option`).
-- Vanilla rates & credit expansion stable: FRA, European swaption, single-name CDS.
-- YoY inflation analytical benchmark stable (`benchmark_price_year_on_year_inflation_swap`).
-- Portfolio & Exposure layer and end-to-end XVA ledger stable.
-- Extended CSA modelling landed (2026-11-01): `CSA` gains collateral reinvestment (`reinvestment_rate_ann`) and initial-margin segregation (`im_segregated`); reinvestment supersedes the collateral remuneration rate in the COLVA leg, and segregation excludes posted IM from CSA netting so the unnetted exposure is funded via MVA; 474 tests, coverage 97.3%, all gates green.
-- Two-factor LGM landed (2026-11-01): `TwoFactorLGM` + `TwoFactorLGMParams` registered as `two_factor_lgm` / `two_factor_gaussian`; two independent Gaussian factors share κ with combined state $x = x_1 + x_2$ and summed accumulated variance; unit tests added (9 new) covering init contracts, summed ζ, reduce-to-single-factor equivalence, swaption pricing, bonds, and path simulation; 483 tests, coverage 97.3%, all gates green.
-- Next up: backlog ideas — Greeks for additional trade types, extended CSA/rehypothecation follow-ups.
+- Multi-asset & full-Hessian AD Greeks landed (2026-11-27): `Dual2` upgraded to compute full symmetric Hessian matrices (`vanna`, `volga`, `convexity`, `cross_gamma`) and `compute_greeks` extended across FX, IR (`ForwardRateAgreementTrade`, `InterestRateSwapTrade`, `SwaptionTrade`), and Inflation (`ZeroCouponInflationSwapTrade`, `YearOnYearInflationSwapTrade`, `CPIOptionTrade`) with 499 tests passing, 97.3% coverage, Ruff & Pyrefly clean.
+- Next up: expanding `Portfolio` / `MarketSimulation` trade coverage beyond FX (multi-asset IR/Inflation trades in netting-set XVA) and raising `portfolio.py` coverage above 95%.
 
 ## How to Update
 

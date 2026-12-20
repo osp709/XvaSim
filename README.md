@@ -7,7 +7,7 @@
 [![Python](https://img.shields.io/badge/Python-3.14%2B-blue.svg)](pyproject.toml)
 [![Build Backend](https://img.shields.io/badge/Build-Hatchling-orange.svg)](pyproject.toml)
 [![Package Manager](https://img.shields.io/badge/Package-uv-green.svg)](https://github.com/astral-sh/uv)
-[![Tests](https://img.shields.io/badge/Tests-469%20Passed-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-499%20Passed-brightgreen.svg)](tests/)
 [![Coverage](https://img.shields.io/badge/Coverage-97.3%25-brightgreen.svg)](docs/FIXES_AND_COVERAGE.md)
 [![Lint](https://img.shields.io/badge/Ruff-Clean-blueviolet.svg)](pyproject.toml)
 [![Typing](https://img.shields.io/badge/Pyrefly-0%20Errors-success.svg)](pyproject.toml)
@@ -22,7 +22,7 @@
 | :--- | :--- | :--- |
 | **Package Version** | `0.1.0` | [`pyproject.toml`](pyproject.toml#L3) |
 | **Python Target** | `>= 3.14` | [`pyproject.toml`](pyproject.toml#L13) |
-| **Test Suite** | **469 passed** (Pytest & Unittest dual-runner compatible) | [`tests/`](tests/) |
+| **Test Suite** | **499 passed** (Pytest & Unittest dual-runner compatible) | [`tests/`](tests/) |
 | **Test Coverage** | **97.3%** (strict quality gate floor: `>= 95.0%`) | [`docs/FIXES_AND_COVERAGE.md`](docs/FIXES_AND_COVERAGE.md) |
 | **Static Typing** | Clean (**0 errors**, Python 3.14 strict mode) | [`uv run pyrefly check`](pyproject.toml#L111) |
 | **Code Style & Linting** | Clean (Ruff rules `E`, `W`, `F`, `I`, `N`, `UP`, `B`, `C4`, `RUF`) | [`uv run ruff check .`](pyproject.toml#L88) |
@@ -73,7 +73,7 @@ The following table summarizes all financial instruments and valuation adjustmen
 | **Portfolio Credit Valuation Adjustment (CVA)** | Credit / Multi-Asset | [`compute_cva`](src/xvasim/cva_engine.py#L186) | Marginal PD via CIR zero-curve | Credit Hazard Rate $\lambda(t)$, Underlying Portfolio Exposure | Path-wise Monte Carlo integration of counterparty default risk across simulated market exposure paths, discount factors, and marginal default probabilities. |
 | **XVA Suite (DVA/FVA/KVA/MVA/COLVA)** | Credit / Multi-Asset | [`compute_dva`](src/xvasim/cva_engine.py#L328), [`compute_fva`](src/xvasim/cva_engine.py#L409), [`compute_kva`](src/xvasim/cva_engine.py#L504), [`compute_mva`](src/xvasim/cva_engine.py#L578), [`compute_colva`](src/xvasim/cva_engine.py#L661), [`compute_total_xva`](src/xvasim/cva_engine.py#L759) | Marginal PD via CIR zero-curve | Credit Hazard Rate, Exposure, Collateral Balance, Discount Factors | Debt, funding, capital, initial-margin, and collateral valuation adjustments with a single-pass `compute_total_xva` aggregator covering both sides of the trade, the CCAR capital charge, and CSA collateral funding. |
 | **Portfolio (FX netting set)** | Credit / Multi-Asset | [`compute_portfolio_exposure`](src/xvasim/portfolio.py#L673), [`simulate_portfolio_exposure`](src/xvasim/portfolio.py#L760), [`compute_portfolio_xva`](src/xvasim/portfolio.py#L816) | Marginal PD via CIR zero-curve | Spot FX $S(t)$, Domestic/foreign IR, Credit Hazard Rate, CSA Collateral | `Trade` protocol ([`FXForwardTrade`](src/xvasim/portfolio.py#L148), [`FXEuropeanOptionTrade`](src/xvasim/portfolio.py#L177)), [`MarketSimulation`](src/xvasim/portfolio.py#L223), [`CSA`](src/xvasim/portfolio.py#L394) collateral, netting-set [`Portfolio`](src/xvasim/portfolio.py#L457), conditional-valuation exposure, and the end-to-end collateralized portfolio XVA ledger with EE/EPE/PFE profile. |
-| **Greeks & Sensitivities** | FX | [`compute_greeks`](src/xvasim/greeks.py#L621) | AD-vs-analytical Black-76 / finite-difference benchmarks | Spot FX $S(t)$, FX vol, Domestic/foreign IR | Dependency-free forward-mode automatic differentiation ([`Dual`](src/xvasim/greeks.py#L53)/[`Dual2`](src/xvasim/greeks.py#L99)) returning delta, gamma, vega, and rho_domestic/rho_foreign for FX forwards and European options via `autodiff`/`closed_form` (analytical AD) and `monte_carlo` (pathwise AD over QMC draws, with standard error). |
+| **Greeks & Sensitivities** | FX / Rates / Inflation | [`compute_greeks`](src/xvasim/greeks.py) | AD-vs-analytical Black-76 / FD benchmarks | Spot FX, FX/CPI/IR vol, Domestic/foreign/nominal/real IR | Dependency-free forward-mode AD ([`Dual`](src/xvasim/greeks.py)/[`Dual2`](src/xvasim/greeks.py)) computing first-order gradients (`delta`, `vega`, `rho*`, `sensitivities`) and full symmetric Hessians (`gamma`, `vanna`, `volga`, `convexity`, `hessian`, `cross_gamma`) across FX, IR (`ForwardRateAgreementTrade`, `InterestRateSwapTrade`, `SwaptionTrade`), and Inflation (`ZeroCouponInflationSwapTrade`, `YearOnYearInflationSwapTrade`, `CPIOptionTrade`). |
 
 ---
 
@@ -1239,10 +1239,11 @@ option = FXEuropeanOptionTrade(
     option_type=OptionType.CALL,
 )
 
-# 1. Analytical forward-mode automatic differentiation
+# 1. Analytical forward-mode automatic differentiation (with full Hessian / cross-gammas)
 greeks = compute_greeks(option, model)
 print(f"Price: {greeks.price:,.2f}, Delta: {greeks.delta:,.2f}, Gamma: {greeks.gamma:,.2f}")
-print(f"Vega:  {greeks.vega:,.2f}, Rho Dom: {greeks.rho_domestic:,.2f}, Rho For: {greeks.rho_foreign:,.2f}")
+print(f"Vega:  {greeks.vega:,.2f}, Vanna: {greeks.vanna:,.2f}, Volga: {greeks.volga:,.2f}")
+print(f"Rho Dom: {greeks.rho_domestic:,.2f}, Rho For: {greeks.rho_foreign:,.2f}")
 
 # 2. Pathwise Monte Carlo automatic differentiation on QMC draws
 mc_greeks = compute_greeks(

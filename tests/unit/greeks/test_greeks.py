@@ -628,3 +628,38 @@ class TestAdEdgeCases(unittest.TestCase):
         np.testing.assert_allclose(out2, np.log(arr))
         out3 = _as_array(dual_erf(arr))
         np.testing.assert_allclose(out3, np.vectorize(math.erf)(arr))
+
+    def test_fx_option_vanna_volga_and_cross_gamma_match_fd(self) -> None:
+        model = _flat_gk_model()
+        call = _option_trade(OptionType.CALL)
+        res = compute_greeks(call, model)
+        hs, hv = 1e-5, 1e-5
+
+        def px(s: float, v: float) -> float:
+            m = GarmanKohlhagenFXModel(
+                spot_fx=s,
+                fx_vol_ann=v,
+                domestic_rate_ann=0.03,
+                foreign_rate_ann=0.01,
+            )
+            return _benchmark_option_price(m, call)
+
+        vanna_fd = (
+            px(1.20 + hs, 0.15 + hv)
+            - px(1.20 + hs, 0.15 - hv)
+            - px(1.20 - hs, 0.15 + hv)
+            + px(1.20 - hs, 0.15 - hv)
+        ) / (4 * hs * hv)
+        volga_fd = (
+            px(1.20, 0.15 + hv) - 2 * px(1.20, 0.15) + px(1.20, 0.15 - hv)
+        ) / (hv * hv)
+        self.assertIsNotNone(res.vanna)
+        self.assertIsNotNone(res.volga)
+        self.assertTrue(math.isclose(float(res.vanna or 0.0), vanna_fd, rel_tol=1e-4))
+        self.assertTrue(math.isclose(float(res.volga or 0.0), volga_fd, rel_tol=1e-4))
+        self.assertAlmostEqual(
+            float(res.cross_gamma("spot_fx", "fx_vol_ann") or 0.0),
+            float(res.vanna or 0.0),
+            places=10,
+        )
+        self.assertIsNone(res.cross_gamma("spot_fx", "nonexistent"))

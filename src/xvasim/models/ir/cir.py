@@ -215,3 +215,25 @@ class CIRInterestRateModel(InterestRateModel):
             r0=self.r0_ann,
             dw_matrix=dw_matrix,
         )
+
+    def initial_state(self, n_paths: int) -> np.ndarray:
+        """Return initial short rate ``r0_ann`` for all paths."""
+        return np.full(n_paths, self.r0_ann, dtype=np.float64)
+
+    def step_state(
+        self,
+        t: float,
+        dt: float,
+        state: np.ndarray,
+        dw: np.ndarray,
+        quanto_corr_vol: float = 0.0,
+    ) -> np.ndarray:
+        """Advance CIR short rate ``r(t)`` by ``dt`` with full truncation."""
+        r_pos = np.maximum(state, 0.0)
+        sqrt_r = np.sqrt(r_pos)
+        drift = (
+            self.kappa_ann * (self.theta_ann - r_pos)
+            - self.sigma_ann * sqrt_r * quanto_corr_vol
+        ) * dt
+        r_next = state + drift + self.sigma_ann * sqrt_r * dw
+        return np.asarray(np.maximum(r_next, 0.0), dtype=np.float64)

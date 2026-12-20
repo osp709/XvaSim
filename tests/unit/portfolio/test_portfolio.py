@@ -1,7 +1,9 @@
 """Unit tests for the portfolio / netting-set exposure layer."""
 
+import dataclasses
 import typing
 import unittest
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -209,6 +211,10 @@ class TestFXForwardTrade(unittest.TestCase):
         with self.assertRaises(ValueError):
             FXForwardTrade("", 1.0, 1.2, 1.0)
         with self.assertRaises(ValueError):
+            FXForwardTrade("id", np.nan, 1.2, 1.0)
+        with self.assertRaises(ValueError):
+            FXForwardTrade("id", np.inf, 1.2, 1.0)
+        with self.assertRaises(ValueError):
             FXForwardTrade("id", 1.0, 0.0, 1.0)
         with self.assertRaises(ValueError):
             FXForwardTrade("id", 1.0, 1.2, 0.0)
@@ -269,19 +275,157 @@ class TestFXEuropeanOptionTrade(unittest.TestCase):
         expected = 10.0 * np.maximum(sim.fx_spot_paths[:, last] - 1.20, 0.0)
         np.testing.assert_allclose(mtm[:, last], expected, rtol=1e-10)
 
-    def test_heston_option_trade_raises(self) -> None:
+    def test_zero_vol_option_returns_discounted_intrinsic(self) -> None:
+        model = GarmanKohlhagenFXModel(
+            spot_fx=1.20,
+            fx_vol_ann=0.0,
+            domestic_rate_ann=0.03,
+            foreign_rate_ann=0.02,
+        )
+        call = FXEuropeanOptionTrade("call0", 100.0, 1.15, 1.0, "call")
+        put = FXEuropeanOptionTrade("put0", 100.0, 1.30, 1.0, "put")
+        sim = simulate_market(model, 2.0, 4, 16, seed=21)
+
+        call_mtm = call.value_paths(sim)
+        put_mtm = put.value_paths(sim)
+
+        p_d0 = np.exp(-0.03 * 1.0)
+        p_f0 = np.exp(-0.02 * 1.0)
+        fwd0 = 1.20 * p_f0 / p_d0
+        np.testing.assert_allclose(
+            call_mtm[:, 0], 100.0 * p_d0 * max(fwd0 - 1.15, 0.0), rtol=1e-10
+        )
+        np.testing.assert_allclose(
+            put_mtm[:, 0], 100.0 * p_d0 * max(1.30 - fwd0, 0.0), rtol=1e-10
+        )
+        # Past maturity dates evaluate to zero
+        self.assertTrue(np.all(call_mtm[:, -1] == 0.0))
+        self.assertTrue(np.all(put_mtm[:, -1] == 0.0))
+
+    def test_heston_option_trade_valuation_and_parity(self) -> None:
         heston = HestonFXModel(
             spot_fx=1.20,
             v_0=0.04,
             kappa_ann=2.0,
             theta_ann=0.04,
-            sigma_v_ann=0.20,
+            sigma_v_ann=0.30,
             rho=-0.5,
             domestic_rate_ann=0.03,
             foreign_rate_ann=0.02,
         )
+        notional = 1_000.0
+        strike = 1.18
+        maturity = 1.0
+        call = FXEuropeanOptionTrade("c", notional, strike, maturity, "call")
+        put = FXEuropeanOptionTrade("p", notional, strike, maturity, "put")
+        fwd = FXForwardTrade("f", notional, strike, maturity)
+        portfolio = Portfolio(trades=[call, put, fwd], netting=False)
+
+        sim = simulate_market(
+            heston,
+            maturity_yrs=1.5,
+            n_steps=24,
+            n_paths=2048,
+            random_type=RandomSequenceType.SOBOL,
+            seed=42,
+        )
+        self.assertIsNotNone(sim.fx_variance_paths)
+        res = compute_portfolio_exposure(portfolio, sim)
+        call_mtm = res.trade_mtm["c"]
+        put_mtm = res.trade_mtm["p"]
+        fwd_mtm = res.trade_mtm["f"]
+
+        # t=0 matches Heston closed-form option price
+        ref_call = heston.closed_form_option_price(
+            strike, maturity, "call", notional
+        )
+        ref_put = heston.closed_form_option_price(
+            strike, maturity, "put", notional
+        )
+        np.testing.assert_allclose(call_mtm[:, 0], ref_call, rtol=1e-5)
+        np.testing.assert_allclose(put_mtm[:, 0], ref_put, rtol=1e-5)
+
+        # Put-call parity holds path-wise before maturity
+        maturity_idx = int(np.where(np.isclose(sim.times_yrs, maturity))[0][0])
+        for j in range(maturity_idx):
+            np.testing.assert_allclose(
+                call_mtm[:, j] - put_mtm[:, j], fwd_mtm[:, j], atol=1e-5
+            )
+
+        # At maturity (t=1.0): exact intrinsic payoff; past maturity -> 0
+        np.testing.assert_allclose(
+            call_mtm[:, maturity_idx],
+            notional * np.maximum(sim.fx_spot_paths[:, maturity_idx] - strike, 0.0),
+            rtol=1e-10,
+        )
+        self.assertTrue(np.all(call_mtm[:, -1] == 0.0))
+        self.assertTrue(np.all(put_mtm[:, -1] == 0.0))
+
+        # Martingale consistency along grid: E[P_d(0,t_j) * V(t_j)] ~= V(0)
+        for j in (4, 8, 12, maturity_idx):
+            disc_mean = float(
+                np.mean(sim.domestic_df_paths[:, j] * call_mtm[:, j])
+            )
+            self.assertAlmostEqual(disc_mean, ref_call, delta=1.5)
+
+        # Manual MarketSimulation with fx_variance_paths only (omitting
+        # domestic_state_paths) also evaluates cleanly.
+        manual_sim = MarketSimulation(
+            times_yrs=sim.times_yrs,
+            n_paths=sim.n_paths,
+            fx_model=heston,
+            fx_spot_paths=sim.fx_spot_paths,
+            foreign_state_paths=sim.foreign_state_paths,
+            domestic_df_paths=sim.domestic_df_paths,
+            foreign_df_paths=sim.foreign_df_paths,
+            fx_variance_paths=sim.fx_variance_paths,
+        )
+        np.testing.assert_allclose(call.value_paths(manual_sim), call_mtm)
+
+    def test_unsupported_fx_option_model_raises(self) -> None:
+        from xvasim.models.base import FXModel
+
+        class _DummyFXModel(FXModel):
+            @property
+            def model_name(self) -> str:
+                return "dummy"
+
+            @property
+            def num_factors(self) -> int:
+                return 1
+
+            @property
+            def spot_fx(self) -> float:
+                return 1.2
+
+            def domestic_discount_factor(
+                self, t: float | np.ndarray
+            ) -> np.ndarray:
+                return np.ones_like(np.asarray(t, dtype=np.float64))
+
+            def foreign_discount_factor(
+                self, t: float | np.ndarray
+            ) -> np.ndarray:
+                return np.ones_like(np.asarray(t, dtype=np.float64))
+
+            def simulate_paths(
+                self,
+                maturity_yrs: float,
+                n_paths: int,
+                n_steps: int,
+                rng: np.random.Generator | None = None,
+                random_type: RandomSequenceType | str = RandomSequenceType.PSEUDO,
+                seed: int | None = None,
+                scramble: bool = True,
+            ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+                times = np.linspace(0.0, maturity_yrs, n_steps + 1)
+                zeros = np.zeros((n_paths, n_steps + 1), dtype=np.float64)
+                spot = np.full((n_paths, n_steps + 1), 1.2, dtype=np.float64)
+                return times, zeros, zeros, spot
+
+        dummy = _DummyFXModel()
         portfolio = Portfolio(trades=[FXEuropeanOptionTrade("c", 1.0, 1.2, 1.0)])
-        sim = simulate_market(heston, 1.5, 3, 32, seed=3)
+        sim = simulate_market(dummy, 1.5, 3, 16, seed=3)
         with self.assertRaises(NotImplementedError):
             compute_portfolio_exposure(portfolio, sim)
 
@@ -455,6 +599,32 @@ class TestPortfolioAggregation(unittest.TestCase):
         self.assertEqual(set(result.trade_mtm), {"fwd", "opt"})
         self.assertEqual(result.n_paths, 64)
         self.assertEqual(result.trade_mtm["fwd"].shape, (64, 5))
+
+    def test_portfolio_metadata_and_empty_aggregation(self) -> None:
+        model = _gk_model()
+        sim = simulate_market(model, 2.0, 4, 16, seed=39)
+        for netting in (True, False):
+            empty = Portfolio(
+                portfolio_id="empty_book", trades=(), netting=netting
+            )
+            self.assertEqual(empty.portfolio_id, "empty_book")
+            self.assertEqual(empty.trade_ids, [])
+            result = compute_portfolio_exposure(empty, sim)
+            np.testing.assert_allclose(result.net_mtm, 0.0)
+            np.testing.assert_allclose(result.exposure, 0.0)
+            np.testing.assert_allclose(result.negative_exposure, 0.0)
+
+    def test_bad_trade_shape_raises(self) -> None:
+        @dataclasses.dataclass(frozen=True)
+        class _BadShapeTrade(FXForwardTrade):
+            def value_paths(self, sim: MarketSimulation) -> np.ndarray:
+                return np.zeros((1, 1), dtype=np.float64)
+
+        model = _gk_model()
+        sim = simulate_market(model, 2.0, 4, 16, seed=40)
+        portfolio = Portfolio(trades=[_BadShapeTrade("bad", 10.0, 1.2, 1.0)])
+        with self.assertRaises(ValueError):
+            compute_portfolio_exposure(portfolio, sim)
 
 
 @pytest.mark.unit
@@ -711,6 +881,71 @@ class TestComputePortfolioXva(unittest.TestCase):
                 n_steps=4,
                 counterparty_credit_spreads_ann=np.array([0.01, 0.02]),
                 own_credit_spreads_ann=np.array([0.01, 0.02]),
+            )
+
+    def test_default_credit_tenors_and_reinvestment_override(self) -> None:
+        model = _gk_model()
+        portfolio = Portfolio(
+            trades=[FXForwardTrade("fwd", 100_000.0, 1.20, 2.0)],
+            csa=CSA(
+                threshold_recv=5_000.0,
+                threshold_post=5_000.0,
+                reinvestment_rate_ann=0.05,
+            ),
+        )
+        spreads = np.array([0.010, 0.011, 0.012, 0.013])
+        result = compute_portfolio_xva(
+            portfolio=portfolio,
+            fx_model=model,
+            maturity_yrs=2.0,
+            n_steps=4,
+            counterparty_credit_spreads_ann=spreads,
+            own_credit_spreads_ann=spreads * 0.6,
+            credit_tenors_yrs=None,
+            collateral_rate_ann=0.001,
+            collateral_reinvestment_rate_ann=0.015,
+            n_paths=64,
+            seed=43,
+        )
+        balance = result["collateral_balance"][:, 1:]
+        df = result["domestic_df_paths"][:, 1:]
+        dt = np.diff(result["times_yrs"])
+        expected_rem = float(np.mean(np.sum(balance * 0.015 * df * dt, axis=1)))
+        self.assertAlmostEqual(result["colva_remuneration"], expected_rem, places=6)
+
+    def test_single_date_grid_raises(self) -> None:
+        model = _gk_model()
+        portfolio = Portfolio(trades=[FXForwardTrade("f", 1.0, 1.2, 2.0)])
+        single_date_res = PortfolioExposureResult(
+            times_yrs=np.array([0.0]),
+            n_paths=4,
+            trade_mtm={},
+            net_mtm=np.zeros((4, 1)),
+            exposure=np.zeros((4, 1)),
+            negative_exposure=np.zeros((4, 1)),
+            collateral_balance=np.zeros((4, 1)),
+            collateralized_exposure=np.zeros((4, 1)),
+            collateralized_negative_exposure=np.zeros((4, 1)),
+            domestic_df_paths=np.ones((4, 1)),
+            foreign_df_paths=np.ones((4, 1)),
+            fx_spot_paths=np.ones((4, 1)),
+        )
+        with (
+            mock.patch(
+                "xvasim.portfolio.simulate_portfolio_exposure",
+                return_value=single_date_res,
+            ),
+            self.assertRaises(ValueError),
+        ):
+            compute_portfolio_xva(
+                portfolio=portfolio,
+                fx_model=model,
+                maturity_yrs=2.0,
+                n_steps=4,
+                counterparty_credit_spreads_ann=np.array([0.01]),
+                own_credit_spreads_ann=np.array([0.01]),
+                credit_tenors_yrs=np.array([1.0]),
+                n_paths=4,
             )
 
 

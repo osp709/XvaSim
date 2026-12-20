@@ -1,10 +1,12 @@
 """Tests for FX Forwards and Options pricing engines."""
 
 import unittest
+from unittest import mock
 
 import numpy as np
 
 from tests.helpers.assertions import assert_mc_within_bounds
+from xvasim.models.base import FXModel
 from xvasim.models.fx.garman_kohlhagen import GarmanKohlhagenFXModel
 from xvasim.models.fx.heston import HestonFXModel
 from xvasim.models.fx.two_currency import TwoCurrencyFXModel
@@ -173,6 +175,68 @@ class TestFXPricing(unittest.TestCase):
             option_type="put",
         )
         self.assertGreater(bm_put["price"], 0.0)
+
+    def test_custom_fx_model_omits_benchmark_while_unexpected_error_surfaces(
+        self,
+    ) -> None:
+        """Unsupported models omit analytical benchmark; real errors are not swallowed."""
+
+        class CustomFX(FXModel):
+            @property
+            def model_name(self) -> str:
+                return "custom_fx"
+
+            @property
+            def spot_fx(self) -> float:
+                return 1.10
+
+            def domestic_discount_factor(self, t: np.ndarray | float) -> np.ndarray:
+                t_arr = np.asarray(t, dtype=np.float64)
+                return np.exp(-0.02 * t_arr)
+
+            def foreign_discount_factor(self, t: np.ndarray | float) -> np.ndarray:
+                t_arr = np.asarray(t, dtype=np.float64)
+                return np.exp(-0.01 * t_arr)
+
+            def simulate_paths(
+                self,
+                maturity_yrs: float,
+                n_paths: int,
+                n_steps: int,
+                rng: np.random.Generator | None = None,
+                random_type: RandomSequenceType | str = RandomSequenceType.PSEUDO,
+                seed: int | None = None,
+                scramble: bool = True,
+            ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+                times = np.linspace(0.0, maturity_yrs, n_steps + 1)
+                zeros = np.zeros((n_paths, n_steps + 1), dtype=np.float64)
+                spot = np.full((n_paths, n_steps + 1), 1.15, dtype=np.float64)
+                return times, zeros, zeros, spot
+
+        custom_res = price_foreign_exchange_option(
+            model=CustomFX(),
+            strike=1.10,
+            maturity_yrs=1.0,
+            n_paths=64,
+            n_steps=4,
+        )
+        self.assertNotIn("analytical_benchmark_price", custom_res)
+        self.assertGreater(custom_res["price"], 0.0)
+
+        with (
+            mock.patch(
+                "xvasim.pricing_engine.benchmark_price_foreign_exchange_option",
+                side_effect=RuntimeError("unexpected failure"),
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            price_foreign_exchange_option(
+                model=self.gk_model,
+                strike=1.15,
+                maturity_yrs=1.0,
+                n_paths=64,
+                n_steps=4,
+            )
 
 
 if __name__ == "__main__":

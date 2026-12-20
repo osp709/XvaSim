@@ -218,6 +218,110 @@ class TestHestonFXModel(unittest.TestCase):
             abs(self.model._characteristic_function(u=0.0, tau=1.0, j=2)), 1.0, places=5
         )
 
+    def test_conditional_option_price_matches_closed_form_and_parity(self) -> None:
+        """Vectorized conditional_option_price matches closed_form and parity."""
+        for opt_type in ("call", "put"):
+            for strike in (0.95, 1.15, 1.35):
+                for tau in (0.25, 1.0, 2.5):
+                    ref = self.model.closed_form_option_price(
+                        strike=strike,
+                        maturity_yrs=tau,
+                        option_type=opt_type,
+                        notional=500.0,
+                    )
+                    cond = float(
+                        self.model.conditional_option_price(
+                            spot=self.model.spot_fx,
+                            variance=self.model.v_0,
+                            strike=strike,
+                            remaining_maturity_yrs=tau,
+                            option_type=opt_type,
+                            notional=500.0,
+                        )
+                    )
+                    self.assertAlmostEqual(cond, ref, places=6)
+
+        spots = np.array([1.05, 1.15, 1.25])
+        vars_lo = np.array([0.01, 0.02, 0.03])
+        vars_hi = np.array([0.05, 0.06, 0.07])
+        calls_lo = self.model.conditional_option_price(
+            spot=spots,
+            variance=vars_lo,
+            strike=1.15,
+            remaining_maturity_yrs=1.0,
+            option_type="call",
+            notional=100.0,
+        )
+        calls_hi = self.model.conditional_option_price(
+            spot=spots,
+            variance=vars_hi,
+            strike=1.15,
+            remaining_maturity_yrs=1.0,
+            option_type="call",
+            notional=100.0,
+        )
+        puts_hi = self.model.conditional_option_price(
+            spot=spots,
+            variance=vars_hi,
+            strike=1.15,
+            remaining_maturity_yrs=1.0,
+            option_type="put",
+            notional=100.0,
+        )
+        self.assertTrue(np.all(calls_hi > calls_lo))
+        p_d = float(self.model.domestic_discount_factor(1.0))
+        p_f = float(self.model.foreign_discount_factor(1.0))
+        np.testing.assert_allclose(
+            calls_hi - puts_hi,
+            100.0 * (spots * p_f - 1.15 * p_d),
+            atol=1e-7,
+        )
+
+    def test_conditional_option_price_zero_vol_of_vol_and_validation(self) -> None:
+        """Zero vol-of-vol falls back to Black-76 and invalid args raise."""
+        det_heston = HestonFXModel(
+            spot_fx=1.20,
+            v_0=0.04,
+            kappa_ann=2.0,
+            theta_ann=0.04,
+            sigma_v_ann=0.0,
+            rho=0.0,
+            domestic_rate_ann=0.03,
+            foreign_rate_ann=0.01,
+        )
+        c_val = float(
+            det_heston.conditional_option_price(
+                spot=1.20,
+                variance=0.04,
+                strike=1.20,
+                remaining_maturity_yrs=1.0,
+                option_type="call",
+            )
+        )
+        p_val = float(
+            det_heston.conditional_option_price(
+                spot=1.20,
+                variance=0.04,
+                strike=1.20,
+                remaining_maturity_yrs=1.0,
+                option_type="put",
+            )
+        )
+        p_d = float(det_heston.domestic_discount_factor(1.0))
+        p_f = float(det_heston.foreign_discount_factor(1.0))
+        self.assertAlmostEqual(
+            c_val - p_val, 1.20 * p_f - 1.20 * p_d, places=10
+        )
+
+        with self.assertRaises(ValueError):
+            det_heston.conditional_option_price(1.2, 0.04, -1.0, 1.0)
+        with self.assertRaises(ValueError):
+            det_heston.conditional_option_price(1.2, 0.04, 1.2, 0.0)
+        with self.assertRaises(ValueError):
+            det_heston.conditional_option_price(
+                1.2, 0.04, 1.2, 1.0, option_type="binary"
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

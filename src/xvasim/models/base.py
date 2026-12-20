@@ -231,6 +231,39 @@ class InterestRateModel(StochasticModel):
         msg = f"swaption_price_normal is not supported by {self.__class__.__name__}"
         raise NotImplementedError(msg)
 
+    def initial_state(self, n_paths: int) -> np.ndarray:
+        """Return the initial state array of shape ``(n_paths,)`` at ``t = 0``."""
+        return np.zeros(n_paths, dtype=np.float64)
+
+    def step_state(
+        self,
+        t: float,
+        dt: float,
+        state: np.ndarray,
+        dw: np.ndarray,
+        quanto_corr_vol: float = 0.0,
+    ) -> np.ndarray:
+        """Advance the state variable from ``t`` to ``t + dt``.
+
+        Args:
+            t: Current simulation time in years.
+            dt: Time step size in years.
+            state: Current state values of shape ``(n_paths,)``.
+            dw: Correlated Brownian increments of shape ``(n_paths,)``.
+            quanto_corr_vol: Optional product ``rho * sigma_spot`` for Girsanov
+                quanto drift adjustment under another numeraire measure.
+
+        Returns:
+            Next state values of shape ``(n_paths,)``.
+        """
+        n_paths = len(state)
+        sim_step = self.simulate_paths(
+            np.array([t, t + dt], dtype=np.float64),
+            n_paths,
+            dw=np.asarray(dw, dtype=np.float64).reshape(-1, 1),
+        )
+        return np.asarray(sim_step[:, -1], dtype=np.float64)
+
 
 class CreditModel(StochasticModel):
     """Abstract base class for credit, hazard-rate, and default intensity models."""

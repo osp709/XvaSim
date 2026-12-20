@@ -24,7 +24,6 @@ symmetric second-order derivative matrix including cross-gammas).
 
 from __future__ import annotations
 
-import dataclasses
 import itertools
 import math
 import typing
@@ -42,7 +41,17 @@ from .models.ir.cir import CIRInterestRateModel
 from .models.ir.hull_white import HullWhite1FModel
 from .models.ir.lgm import LGMModel, LGMParams
 from .models.ir.vasicek import VasicekModel
-from .portfolio import FXEuropeanOptionTrade, FXForwardTrade, _option_is_call
+from .portfolio import (
+    CPIOptionTrade,
+    ForwardRateAgreementTrade,
+    FXEuropeanOptionTrade,
+    FXForwardTrade,
+    InterestRateSwapTrade,
+    SwaptionTrade,
+    YearOnYearInflationSwapTrade,
+    ZeroCouponInflationSwapTrade,
+    _option_is_call,
+)
 from .pricing_engine import (
     OptionType,
     _b_function_kernel,
@@ -81,217 +90,6 @@ type TradeInput = (
     | CPIOptionTrade
 )
 type ModelInput = FXModel | InterestRateModel | LGMParams | InflationModel
-
-
-# ---------------------------------------------------------------------------
-# Trade contracts for IR and inflation Greeks
-# ---------------------------------------------------------------------------
-
-
-def _validate_trade_header(trade_id: str, notional: float) -> None:
-    """Validate common trade identifier and notional fields."""
-    if not trade_id or not isinstance(trade_id, str):
-        msg = f"trade_id must be a non-empty string, got {trade_id!r}"
-        raise ValueError(msg)
-    if not np.isfinite(notional):
-        msg = f"notional must be finite, got {notional}"
-        raise ValueError(msg)
-
-
-@dataclasses.dataclass(frozen=True)
-class ForwardRateAgreementTrade:
-    """Single-period Forward Rate Agreement (FRA) contract descriptor.
-
-    Attributes:
-        trade_id: Unique trade identifier.
-        notional: Contract notional amount.
-        fixed_rate_ann: Contracted annualised fixed rate ``K``.
-        start_yrs: Fixing / period start time ``T_1`` in years.
-        end_yrs: Settlement / period end time ``T_2`` in years.
-        is_payer: If True, pays fixed and receives floating.
-    """
-
-    trade_id: str
-    notional: float
-    fixed_rate_ann: float
-    start_yrs: float
-    end_yrs: float
-    is_payer: bool = True
-
-    def __post_init__(self) -> None:
-        _validate_trade_header(self.trade_id, self.notional)
-        if not np.isfinite(self.fixed_rate_ann):
-            msg = f"fixed_rate_ann must be finite, got {self.fixed_rate_ann}"
-            raise ValueError(msg)
-        if self.start_yrs < 0.0:
-            msg = f"start_yrs must be non-negative, got {self.start_yrs}"
-            raise ValueError(msg)
-        if self.end_yrs <= self.start_yrs:
-            msg = (
-                f"end_yrs ({self.end_yrs}) must exceed start_yrs ({self.start_yrs})"
-            )
-            raise ValueError(msg)
-
-
-@dataclasses.dataclass(frozen=True)
-class InterestRateSwapTrade:
-    """Single-currency vanilla Interest Rate Swap (IRS) contract descriptor.
-
-    Attributes:
-        trade_id: Unique trade identifier.
-        notional: Swap notional amount.
-        fixed_rate_ann: Annualised fixed coupon rate ``K``.
-        tenor_yrs: Total swap tenor in years (used if ``payment_times_yrs`` is None).
-        payment_times_yrs: Optional explicit coupon payment dates in years.
-        pay_freq_yrs: Coupon frequency in years when ``tenor_yrs`` is given.
-        spread_ann: Annualised spread on the floating leg.
-        is_payer: If True, pays fixed and receives floating.
-    """
-
-    trade_id: str
-    notional: float
-    fixed_rate_ann: float
-    tenor_yrs: float | None = None
-    payment_times_yrs: tuple[float, ...] | list[float] | np.ndarray | None = None
-    pay_freq_yrs: float = 0.5
-    spread_ann: float = 0.0
-    is_payer: bool = True
-
-    def __post_init__(self) -> None:
-        _validate_trade_header(self.trade_id, self.notional)
-        if not np.isfinite(self.fixed_rate_ann) or not np.isfinite(self.spread_ann):
-            msg = "fixed_rate_ann and spread_ann must be finite"
-            raise ValueError(msg)
-        pts = (
-            list(self.payment_times_yrs)
-            if isinstance(self.payment_times_yrs, tuple)
-            else self.payment_times_yrs
-        )
-        _generate_swap_schedule(self.tenor_yrs, pts, self.pay_freq_yrs)
-
-
-@dataclasses.dataclass(frozen=True)
-class SwaptionTrade:
-    """European cash-settled payer/receiver swaption contract descriptor.
-
-    Attributes:
-        trade_id: Unique trade identifier.
-        notional: Underlying swap notional.
-        expiry_yrs: Option expiry ``T_0`` in years.
-        swap_tenor_yrs: Underlying swap tenor ``T_n - T_0`` in years.
-        fixed_rate_ann: Annualised strike coupon rate ``K``.
-        pay_freq_yrs: Underlying fixed-leg payment frequency in years.
-        is_payer: If True, payer swaption; if False, receiver swaption.
-    """
-
-    trade_id: str
-    notional: float
-    expiry_yrs: float
-    swap_tenor_yrs: float
-    fixed_rate_ann: float
-    pay_freq_yrs: float = 0.5
-    is_payer: bool = True
-
-    def __post_init__(self) -> None:
-        _validate_trade_header(self.trade_id, self.notional)
-        if self.expiry_yrs < 0.0:
-            msg = f"expiry_yrs must be non-negative, got {self.expiry_yrs}"
-            raise ValueError(msg)
-        if self.swap_tenor_yrs <= 0.0:
-            msg = f"swap_tenor_yrs must be positive, got {self.swap_tenor_yrs}"
-            raise ValueError(msg)
-        if self.pay_freq_yrs <= 0.0:
-            msg = f"pay_freq_yrs must be positive, got {self.pay_freq_yrs}"
-            raise ValueError(msg)
-        if not np.isfinite(self.fixed_rate_ann):
-            msg = f"fixed_rate_ann must be finite, got {self.fixed_rate_ann}"
-            raise ValueError(msg)
-
-
-@dataclasses.dataclass(frozen=True)
-class ZeroCouponInflationSwapTrade:
-    """Zero-Coupon Inflation Swap (ZCIS) contract descriptor.
-
-    Attributes:
-        trade_id: Unique trade identifier.
-        notional: Trade notional amount.
-        strike_rate_ann: Annualised fixed inflation rate ``K``.
-        maturity_yrs: Swap maturity in years.
-        is_payer: If True, pays fixed and receives realized CPI return.
-    """
-
-    trade_id: str
-    notional: float
-    strike_rate_ann: float
-    maturity_yrs: float
-    is_payer: bool = True
-
-    def __post_init__(self) -> None:
-        _validate_trade_header(self.trade_id, self.notional)
-        if not np.isfinite(self.strike_rate_ann) or self.strike_rate_ann <= -1.0:
-            msg = f"strike_rate_ann must exceed -1.0, got {self.strike_rate_ann}"
-            raise ValueError(msg)
-        if self.maturity_yrs <= 0.0:
-            msg = f"maturity_yrs must be strictly positive, got {self.maturity_yrs}"
-            raise ValueError(msg)
-
-
-@dataclasses.dataclass(frozen=True)
-class YearOnYearInflationSwapTrade:
-    """Year-on-Year (YoY) Inflation Swap contract descriptor.
-
-    Attributes:
-        trade_id: Unique trade identifier.
-        notional: Trade notional amount.
-        fixed_rate_ann: Annualised fixed swap coupon rate ``K``.
-        payment_times_yrs: Payment dates in years (strictly positive).
-        is_payer: If True, pays fixed and receives annual CPI growth.
-    """
-
-    trade_id: str
-    notional: float
-    fixed_rate_ann: float
-    payment_times_yrs: tuple[float, ...] | list[float] | np.ndarray
-    is_payer: bool = True
-
-    def __post_init__(self) -> None:
-        _validate_trade_header(self.trade_id, self.notional)
-        if not np.isfinite(self.fixed_rate_ann):
-            msg = f"fixed_rate_ann must be finite, got {self.fixed_rate_ann}"
-            raise ValueError(msg)
-        pay_times = np.sort(np.asarray(self.payment_times_yrs, dtype=np.float64))
-        if len(pay_times) == 0 or float(pay_times[0]) <= 0.0:
-            msg = "payment_times_yrs must be non-empty with strictly positive entries"
-            raise ValueError(msg)
-
-
-@dataclasses.dataclass(frozen=True)
-class CPIOptionTrade:
-    """European Zero-Coupon CPI Option (Caplet / Floorlet) contract descriptor.
-
-    Attributes:
-        trade_id: Unique trade identifier.
-        notional: Trade notional amount.
-        strike_rate_ann: Annualised inflation strike rate ``K``.
-        maturity_yrs: Option expiry in years.
-        option_type: ``OptionType.CALL`` / ``"call"`` or ``"put"``.
-    """
-
-    trade_id: str
-    notional: float
-    strike_rate_ann: float
-    maturity_yrs: float
-    option_type: OptionType | str = OptionType.CALL
-
-    def __post_init__(self) -> None:
-        _validate_trade_header(self.trade_id, self.notional)
-        if not np.isfinite(self.strike_rate_ann) or self.strike_rate_ann <= -1.0:
-            msg = f"strike_rate_ann must exceed -1.0, got {self.strike_rate_ann}"
-            raise ValueError(msg)
-        if self.maturity_yrs <= 0.0:
-            msg = f"maturity_yrs must be strictly positive, got {self.maturity_yrs}"
-            raise ValueError(msg)
-        _option_is_call(self.option_type)
 
 
 # ---------------------------------------------------------------------------

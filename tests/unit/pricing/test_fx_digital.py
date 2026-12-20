@@ -1,6 +1,7 @@
 """Tests for binary (digital) FX option pricing."""
 
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -369,6 +370,49 @@ class TestFXDigitalOptionPricing(unittest.TestCase):
         upper = self.notional * self.cash_amount * self.df_d
         self.assertLess(res["price"], upper)
         self.assertGreater(res["price"], 0.99 * upper)
+
+    def test_heston_mc_omits_benchmark_while_unexpected_error_surfaces(self) -> None:
+        """Heston digital omits analytical benchmark; unexpected errors propagate."""
+        heston = HestonFXModel(
+            spot_fx=self.spot_fx,
+            kappa_ann=2.0,
+            theta_ann=0.04,
+            sigma_v_ann=0.2,
+            rho=-0.3,
+            domestic_rate_ann=self.rd,
+            foreign_rate_ann=self.rf,
+        )
+        res = price_digital_option(
+            model=heston,
+            strike=1.20,
+            maturity_yrs=0.5,
+            notional=1.0,
+            option_type="call",
+            payoff_type="cash",
+            n_paths=64,
+            n_steps=4,
+            seed=5,
+        )
+        self.assertNotIn("analytical_benchmark_price", res)
+
+        with (
+            mock.patch(
+                "xvasim.pricing_engine.benchmark_price_digital_option",
+                side_effect=RuntimeError("unexpected digital failure"),
+            ),
+            self.assertRaises(RuntimeError),
+        ):
+            price_digital_option(
+                model=self.model,
+                strike=1.20,
+                maturity_yrs=0.5,
+                notional=1.0,
+                option_type="call",
+                payoff_type="cash",
+                n_paths=64,
+                n_steps=4,
+                seed=5,
+            )
 
     @staticmethod
     def _norm_cdf(z: float) -> float:

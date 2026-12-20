@@ -166,6 +166,14 @@ class TestBaseClasses(unittest.TestCase):
         self.assertEqual(inf.risk_factor_type, RiskFactorType.INFLATION)
         self.assertEqual(inf.base_cpi, 100.0)
 
+    def test_ir_base_initial_and_step_state_fallback(self) -> None:
+        """Default InterestRateModel.initial_state and step_state fallback work."""
+        ir = DummyIRModel()
+        s0 = ir.initial_state(5)
+        np.testing.assert_array_equal(s0, np.zeros(5))
+        s1 = ir.step_state(0.0, 0.25, s0, np.ones(5))
+        np.testing.assert_array_equal(s1, np.zeros(5))
+
 
 if __name__ == "__main__":
     unittest.main()

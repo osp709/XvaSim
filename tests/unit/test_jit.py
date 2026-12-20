@@ -315,6 +315,44 @@ class TestJITKernels(unittest.TestCase):
         obj2 = cir_calibration_objective_kernel(p_vec, tenors, spreads)
         self.assertEqual(obj1, obj2)
 
+    def test_cir_kernel_edge_guards(self) -> None:
+        """Verify NaN, zero/negative parameter, and overflow denominator guards."""
+        cir_surv_py = getattr(
+            cir_survival_probability_kernel,
+            "py_func",
+            cir_survival_probability_kernel,
+        )
+        cir_obj_py = getattr(
+            cir_calibration_objective_kernel,
+            "py_func",
+            cir_calibration_objective_kernel,
+        )
+
+        # NaN tenor and huge tenor asymptotic branch (overflow-free)
+        tenors_edge = np.array([0.0, np.nan, 1200.0, 1e6])
+        surv = cir_surv_py(tenors_edge, 0.5, 0.03, 0.10, 0.02)
+        self.assertAlmostEqual(float(surv[0]), 1.0)
+        self.assertTrue(np.isnan(surv[1]))
+        self.assertGreater(float(surv[2]), 0.0)
+        self.assertLess(float(surv[2]), 1e-10)
+        self.assertEqual(float(surv[3]), 0.0)
+
+        # Non-positive parameter penalty and NaN input penalty in objective
+        spreads = np.array([0.02, 0.025])
+        tenors_ok = np.array([1.0, 2.0])
+        self.assertEqual(
+            cir_obj_py(np.array([-0.1, 0.03, 0.10, 0.02]), tenors_ok, spreads),
+            1e12,
+        )
+        self.assertEqual(
+            cir_obj_py(
+                np.array([0.5, 0.03, 0.10, 0.02]),
+                np.array([1.0, np.nan]),
+                spreads,
+            ),
+            1e12,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1097,7 +1097,7 @@ def price_foreign_exchange_option(
             option_type=resolved,
         )
         ana_price: float | None = ana_res["price"]
-    except Exception:
+    except (TypeError, NotImplementedError):
         ana_price = None
 
     res_dict: dict[str, float | np.ndarray] = {
@@ -1360,7 +1360,7 @@ def price_digital_option(
             cash_amount=cash_amount,
         )
         ana_price: float | None = ana_res["price"]
-    except Exception:
+    except (TypeError, NotImplementedError):
         ana_price = None
 
     res_dict: dict[str, float | np.ndarray] = {

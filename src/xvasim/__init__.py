@@ -27,15 +27,9 @@ from .cva_engine import (
     compute_total_xva,
 )
 from .greeks import (
-    CPIOptionTrade,
     Dual,
     Dual2,
-    ForwardRateAgreementTrade,
     GreeksResult,
-    InterestRateSwapTrade,
-    SwaptionTrade,
-    YearOnYearInflationSwapTrade,
-    ZeroCouponInflationSwapTrade,
     compute_greeks,
 )
 from .jit import (
@@ -89,12 +83,18 @@ from .models import (
 )
 from .portfolio import (
     CSA,
+    CPIOptionTrade,
+    ForwardRateAgreementTrade,
     FXEuropeanOptionTrade,
     FXForwardTrade,
+    InterestRateSwapTrade,
     MarketSimulation,
     Portfolio,
     PortfolioExposureResult,
+    SwaptionTrade,
     Trade,
+    YearOnYearInflationSwapTrade,
+    ZeroCouponInflationSwapTrade,
     compute_collateral_balance,
     compute_portfolio_exposure,
     compute_portfolio_xva,

@@ -270,6 +270,22 @@ class LGMModel(InterestRateModel):
             dw_matrix=dw_matrix,
         )
 
+    def step_state(
+        self,
+        t: float,
+        dt: float,
+        state: np.ndarray,
+        dw: np.ndarray,
+        quanto_corr_vol: float = 0.0,
+    ) -> np.ndarray:
+        """Advance LGM state ``x(t)`` by ``dt`` with optional quanto drift."""
+        sig = self.sigma_at(t)
+        quanto_drift = -sig * quanto_corr_vol
+        return np.asarray(
+            state - self.kappa_ann * state * dt + quanto_drift * dt + sig * dw,
+            dtype=np.float64,
+        )
+
     def swaption_price_normal(
         self,
         expiry_yrs: float,

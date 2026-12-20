@@ -14,9 +14,11 @@ Public API
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import typing
 
 import numpy as np
+from numpy.polynomial.legendre import leggauss
 from scipy.integrate import quad
 from scipy.optimize import minimize
 from scipy.special import ndtr, ndtri
@@ -32,6 +34,24 @@ __all__ = [
     "convert_rr_bf_to_strikes_and_vols",
     "malz_delta_smile",
 ]
+
+_LEWIS_PANEL_NODES = 32
+_LEWIS_PANEL_EDGES = (0.0, 2.0, 8.0, 24.0, 72.0, 200.0, 600.0, 1800.0)
+
+
+def _build_lewis_quadrature_grid() -> tuple[np.ndarray, np.ndarray]:
+    """Build composite Gauss-Legendre nodes and weights for Lewis Fourier integrals."""
+    nodes, weights = leggauss(_LEWIS_PANEL_NODES)
+    u_parts: list[np.ndarray] = []
+    w_parts: list[np.ndarray] = []
+    for lo, hi in itertools.pairwise(_LEWIS_PANEL_EDGES):
+        half_w = 0.5 * (hi - lo)
+        u_parts.append(half_w * (nodes + 1.0) + lo)
+        w_parts.append(half_w * weights)
+    return np.concatenate(u_parts), np.concatenate(w_parts)
+
+
+_LEWIS_U_GRID, _LEWIS_DU_GRID = _build_lewis_quadrature_grid()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -413,7 +433,12 @@ class HestonFXModel(FXModel):
                     p_h = m_inst.closed_form_option_price(k_val, t_val, opt_type)
                     err = (p_h - p_mkt) / vega_val
                     total_loss += err * err
-                except Exception:
+                except (
+                    ValueError,
+                    ZeroDivisionError,
+                    FloatingPointError,
+                    OverflowError,
+                ):
                     return 1e8
             return float(total_loss)
 
@@ -721,6 +746,157 @@ class HestonFXModel(FXModel):
         # Put via Put-Call Parity
         put_price = call_price - self._spot_fx * df_f + strike * df_d
         return notional * max(0.0, put_price)
+
+    def conditional_option_price(
+        self,
+        spot: float | np.ndarray,
+        variance: float | np.ndarray,
+        strike: float,
+        remaining_maturity_yrs: float,
+        option_type: str = "call",
+        notional: float = 1.0,
+        domestic_df: float | np.ndarray | None = None,
+        foreign_df: float | np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Vectorized European FX option price conditional on spot and variance.
+
+        Uses the Lewis (2001) single-integral Fourier representation under the
+        Albrecher et al. (2007) Little Heston Trap characteristic function with a
+        path-wise Black-Scholes control variate matching the expected integrated
+        variance over ``remaining_maturity_yrs``. When ``sigma_v_ann < 1e-6``,
+        reduces directly to the exact deterministic-variance Black-76 formula.
+
+        Args:
+            spot: Spot FX rate(s) ``S(t)``.
+            variance: Instantaneous variance(s) ``v(t)`` (clamped to ``>= 0``).
+            strike: Option strike (domestic per foreign, strictly positive).
+            remaining_maturity_yrs: Remaining time to expiry ``T - t`` in years
+                (strictly positive).
+            option_type: ``"call"`` or ``"put"``.
+            notional: Option notional in foreign currency units.
+            domestic_df: Optional conditional domestic discount factor(s)
+                ``P_d(t, T)``. Defaults to ``self.domestic_discount_factor(tau)``.
+            foreign_df: Optional conditional foreign discount factor(s)
+                ``P_f(t, T)``. Defaults to ``self.foreign_discount_factor(tau)``.
+
+        Returns:
+            Array of conditional option prices in domestic currency matching the
+            broadcast shape of the inputs.
+        """
+        if strike <= 0.0:
+            msg = f"strike must be strictly positive, got {strike}"
+            raise ValueError(msg)
+        if remaining_maturity_yrs <= 0.0:
+            msg = (
+                "remaining_maturity_yrs must be strictly positive, "
+                f"got {remaining_maturity_yrs}"
+            )
+            raise ValueError(msg)
+        opt_norm = option_type.strip().lower()
+        if opt_norm not in ("call", "put"):
+            msg = f"option_type must be 'call' or 'put', got {option_type!r}"
+            raise ValueError(msg)
+
+        p_d_raw = (
+            self.domestic_discount_factor(remaining_maturity_yrs)
+            if domestic_df is None
+            else domestic_df
+        )
+        p_f_raw = (
+            self.foreign_discount_factor(remaining_maturity_yrs)
+            if foreign_df is None
+            else foreign_df
+        )
+        spot_arr, var_arr, p_d_arr, p_f_arr = np.broadcast_arrays(
+            np.asarray(spot, dtype=np.float64),
+            np.asarray(variance, dtype=np.float64),
+            np.asarray(p_d_raw, dtype=np.float64),
+            np.asarray(p_f_raw, dtype=np.float64),
+        )
+        orig_shape = spot_arr.shape
+        spot_flat = np.maximum(spot_arr.ravel(), 1e-18)
+        var_flat = np.maximum(var_arr.ravel(), 0.0)
+        p_d_flat = np.maximum(p_d_arr.ravel(), 1e-18)
+        p_f_flat = np.maximum(p_f_arr.ravel(), 0.0)
+
+        tau = remaining_maturity_yrs
+        kappa = self._kappa_ann
+        theta = self._theta_ann
+        sigma_v = self._sigma_v_ann
+        rho = self._rho
+
+        fwd = spot_flat * p_f_flat / p_d_flat
+        x_log = np.log(np.maximum(fwd, 1e-18) / strike)
+        mean_rev_factor = (1.0 - np.exp(-kappa * tau)) / kappa
+        w = np.maximum(theta * tau + (var_flat - theta) * mean_rev_factor, 0.0)
+        vol_sqrt = np.sqrt(w)
+
+        safe_vol = np.where(vol_sqrt > 1e-12, vol_sqrt, 1.0)
+        d1 = np.where(vol_sqrt > 1e-12, (x_log + 0.5 * w) / safe_vol, 0.0)
+        intrinsic_call = p_d_flat * np.maximum(fwd - strike, 0.0)
+        bs_call = np.where(
+            vol_sqrt > 1e-12,
+            p_d_flat * (fwd * ndtr(d1) - strike * ndtr(d1 - vol_sqrt)),
+            intrinsic_call,
+        )
+
+        if sigma_v < 1e-6 or spot_flat.size == 0:
+            call_price = bs_call
+        else:
+            u_grid = _LEWIS_U_GRID
+            du_grid = _LEWIS_DU_GRID
+            xi = u_grid - 0.5j
+            beta = kappa - rho * sigma_v * 1j * xi
+            d = np.sqrt(beta**2 + (sigma_v**2) * (u_grid**2 + 0.25))
+            g = (beta - d) / (beta + d)
+            exp_dt = np.exp(-d * tau)
+            sig_sq = sigma_v**2
+            c_val = (kappa * theta / sig_sq) * (
+                (beta - d) * tau - 2.0 * np.log((1.0 - g * exp_dt) / (1.0 - g))
+            )
+            d_val = ((beta - d) / sig_sq) * (
+                (1.0 - exp_dt) / (1.0 - g * exp_dt)
+            )
+
+            v_min = float(np.min(var_flat))
+            w_min = float(np.min(w))
+            mag = np.maximum(
+                np.abs(np.exp(c_val + d_val * v_min)),
+                np.exp(-0.5 * (u_grid**2 + 0.25) * w_min),
+            )
+            active = mag > 1e-12
+            active[:_LEWIS_PANEL_NODES] = True
+            u_act = u_grid[active]
+            du_act = du_grid[active]
+            c_act = c_val[active]
+            d_act = d_val[active]
+            denom = u_act**2 + 0.25
+
+            n_pts = spot_flat.size
+            integral = np.empty(n_pts, dtype=np.float64)
+            batch_size = 4096
+            for start in range(0, n_pts, batch_size):
+                end = min(start + batch_size, n_pts)
+                phi_h = np.exp(
+                    c_act[None, :] + d_act[None, :] * var_flat[start:end, None]
+                )
+                phi_bs = np.exp(
+                    -0.5 * denom[None, :] * w[start:end, None]
+                )
+                osc = np.exp(1j * u_act[None, :] * x_log[start:end, None])
+                integrand = np.real(osc * (phi_h - phi_bs)) / denom[None, :]
+                integral[start:end] = integrand @ du_act
+
+            raw_call = (
+                bs_call
+                - p_d_flat * np.sqrt(np.maximum(fwd, 0.0) * strike) / np.pi * integral
+            )
+            call_price = np.clip(raw_call, intrinsic_call, p_d_flat * fwd)
+
+        if opt_norm == "call":
+            return (notional * call_price).reshape(orig_shape)
+        put_price = np.maximum(call_price - p_d_flat * (fwd - strike), 0.0)
+        return (notional * put_price).reshape(orig_shape)
 
     def simulate_paths(
         self,

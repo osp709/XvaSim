@@ -663,3 +663,39 @@ class TestAdEdgeCases(unittest.TestCase):
             places=10,
         )
         self.assertIsNone(res.cross_gamma("spot_fx", "nonexistent"))
+
+    def test_greeks_error_paths_and_delattr(self) -> None:
+        """Verify unsupported model/trade errors and GreeksResult attribute access."""
+        call = _option_trade(OptionType.CALL)
+        heston = HestonFXModel(
+            spot_fx=1.20,
+            kappa_ann=2.0,
+            theta_ann=0.04,
+            sigma_v_ann=0.2,
+            rho=-0.3,
+            domestic_rate_ann=0.03,
+            foreign_rate_ann=0.01,
+        )
+        with self.assertRaises(NotImplementedError):
+            compute_greeks(call, heston, method="monte_carlo")
+
+        lgm = LGMModel(
+            kappa_ann=0.03,
+            sigma_grid_yrs=np.array([5.0]),
+            sigma_values_ann=np.array([0.01]),
+            discount_curve_yrs=np.array([0.0, 5.0]),
+            discount_factors=np.array([1.0, np.exp(-0.15)]),
+        )
+        with self.assertRaises(TypeError):
+            compute_greeks(call, lgm)
+
+        res = compute_greeks(call, _flat_gk_model())
+        self.assertIsNone(res.rho_nominal)
+        self.assertIsNone(res.rho_real)
+        res.custom_tag = 1.0
+        self.assertEqual(res.custom_tag, 1.0)
+        del res.custom_tag
+        with self.assertRaises(AttributeError):
+            _ = res.custom_tag
+        with self.assertRaises(AttributeError):
+            del res.nonexistent_attr

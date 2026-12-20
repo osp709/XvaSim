@@ -13,6 +13,7 @@ Public API
 from __future__ import annotations
 
 import dataclasses
+import typing
 
 import numpy as np
 
@@ -214,11 +215,15 @@ class TwoCurrencyFXModel(FXModel):
 
         x_dom = np.zeros((n_paths, n_steps + 1), dtype=np.float64)
         x_for = np.zeros((n_paths, n_steps + 1), dtype=np.float64)
+        x_dom[:, 0] = self._domestic.initial_state(n_paths)
+        x_for[:, 0] = self._foreign.initial_state(n_paths)
         ln_fx = np.zeros((n_paths, n_steps + 1), dtype=np.float64)
         ln_fx[:, 0] = np.log(self._spot_fx)
 
         rho_f_fx = self._correlation_matrix[1, 2]
         vol_fx = self._fx_vol_ann
+        dom_is_lgm = isinstance(self._domestic, LGMModel)
+        for_is_lgm = isinstance(self._foreign, LGMModel)
 
         z_all = generate_normal_draws(
             n_paths=n_paths,
@@ -239,66 +244,38 @@ class TwoCurrencyFXModel(FXModel):
             dw_f = z_corr[:, 1] * sqrt_dt
             dw_fx = z_corr[:, 2] * sqrt_dt
 
-            # Domestic state evolution
-            if isinstance(self._domestic, LGMModel):
-                sig_d = self._domestic.sigma_at(t)
-                kd = self._domestic.kappa_ann
-                x_dom[:, step + 1] = (
-                    x_dom[:, step] - kd * x_dom[:, step] * dt + sig_d * dw_d
-                )
-            else:
-                # General diffusion step
-                sim_step = self._domestic.simulate_paths(
-                    np.array([t, t + dt]),
-                    n_paths,
-                    rng,
-                    dw=dw_d.reshape(-1, 1),
-                )
-                x_dom[:, step + 1] = sim_step[:, -1]
-
-            # Foreign state evolution with quanto drift adjustment
-            if isinstance(self._foreign, LGMModel):
-                sig_f = self._foreign.sigma_at(t)
-                kf = self._foreign.kappa_ann
-                quanto_drift = -sig_f * rho_f_fx * vol_fx
-                x_for[:, step + 1] = (
-                    x_for[:, step]
-                    - kf * x_for[:, step] * dt
-                    + quanto_drift * dt
-                    + sig_f * dw_f
-                )
-            else:
-                # General quanto adjustment on foreign diffusion
-                sim_step = self._foreign.simulate_paths(
-                    np.array([t, t + dt]),
-                    n_paths,
-                    rng,
-                    dw=dw_f.reshape(-1, 1),
-                )
-                x_for[:, step + 1] = sim_step[:, -1]
+            x_dom[:, step + 1] = self._domestic.step_state(
+                t, dt, x_dom[:, step], dw_d
+            )
+            x_for[:, step + 1] = self._foreign.step_state(
+                t,
+                dt,
+                x_for[:, step],
+                dw_f,
+                quanto_corr_vol=rho_f_fx * vol_fx,
+            )
 
             # Short rates at step t
-            # For exact forward consistency with discrete steps:
-            df_d_t = float(self._domestic.interpolate_discount_factor(t))
-            df_d_t1 = float(self._domestic.interpolate_discount_factor(t + dt))
-            df_f_t = float(self._foreign.interpolate_discount_factor(t))
-            df_f_t1 = float(self._foreign.interpolate_discount_factor(t + dt))
-
-            fwd_d = -np.log(df_d_t1 / max(df_d_t, 1e-18)) / dt
-            fwd_f = -np.log(df_f_t1 / max(df_f_t, 1e-18)) / dt
-
-            if isinstance(self._domestic, LGMModel):
-                kd = self._domestic.kappa_ann
+            if dom_is_lgm:
+                dom_lgm = typing.cast(LGMModel, self._domestic)
+                df_d_t = float(dom_lgm.interpolate_discount_factor(t))
+                df_d_t1 = float(dom_lgm.interpolate_discount_factor(t + dt))
+                fwd_d = -np.log(df_d_t1 / max(df_d_t, 1e-18)) / dt
+                kd = dom_lgm.kappa_ann
                 h_prime_d = np.exp(-kd * t)
-                zeta_d = self._domestic.zeta(t)
+                zeta_d = dom_lgm.zeta(t)
                 r_d = fwd_d + h_prime_d * x_dom[:, step] + 0.5 * h_prime_d**2 * zeta_d
             else:
                 r_d = self._domestic.short_rate(t, x_dom[:, step])
 
-            if isinstance(self._foreign, LGMModel):
-                kf = self._foreign.kappa_ann
+            if for_is_lgm:
+                for_lgm = typing.cast(LGMModel, self._foreign)
+                df_f_t = float(for_lgm.interpolate_discount_factor(t))
+                df_f_t1 = float(for_lgm.interpolate_discount_factor(t + dt))
+                fwd_f = -np.log(df_f_t1 / max(df_f_t, 1e-18)) / dt
+                kf = for_lgm.kappa_ann
                 h_prime_f = np.exp(-kf * t)
-                zeta_f = self._foreign.zeta(t)
+                zeta_f = for_lgm.zeta(t)
                 r_f = fwd_f + h_prime_f * x_for[:, step] + 0.5 * h_prime_f**2 * zeta_f
             else:
                 r_f = self._foreign.short_rate(t, x_for[:, step])

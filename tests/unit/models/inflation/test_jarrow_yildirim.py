@@ -8,8 +8,10 @@ from xvasim.models.inflation.jarrow_yildirim import (
     InflationSimulationResult,
     JarrowYildirimModel,
 )
+from xvasim.models.ir.cir import CIRInterestRateModel
 from xvasim.models.ir.hull_white import HullWhite1FModel
 from xvasim.models.ir.lgm import LGMModel, LGMParams
+from xvasim.models.ir.vasicek import VasicekModel
 from xvasim.qmc import RandomSequenceType
 
 
@@ -232,6 +234,89 @@ class TestJarrowYildirimModel(unittest.TestCase):
         self.assertEqual(res.nominal_states.shape, (30, 5))
         self.assertEqual(res.real_states.shape, (30, 5))
         self.assertEqual(res.cpi_index.shape, (30, 5))
+
+    def test_hw_state_continuity_and_quanto_drift(self) -> None:
+        """HW1F legs in JarrowYildirim evolve continuously and apply real quanto drift."""
+        t_mat = 2.0
+        n_steps = 40
+        n_paths = 2000
+        dt = t_mat / n_steps
+        a = self.nom_hw.a_ann
+        sig = self.nom_hw.sigma_ann
+
+        jy_zero = JarrowYildirimModel(
+            nominal_ir_model=self.nom_hw,
+            real_ir_model=self.real_hw,
+            base_cpi=100.0,
+            cpi_vol_ann=0.05,
+            correlation_matrix=np.eye(3),
+        )
+        corr_pos = np.array(
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.85], [0.0, 0.85, 1.0]],
+            dtype=np.float64,
+        )
+        jy_pos = JarrowYildirimModel(
+            nominal_ir_model=self.nom_hw,
+            real_ir_model=self.real_hw,
+            base_cpi=100.0,
+            cpi_vol_ann=0.05,
+            correlation_matrix=corr_pos,
+        )
+        res_0 = jy_zero.simulate_paths(
+            t_mat, n_paths, n_steps, random_type=RandomSequenceType.SOBOL, seed=19
+        )
+        res_pos = jy_pos.simulate_paths(
+            t_mat, n_paths, n_steps, random_type=RandomSequenceType.SOBOL, seed=19
+        )
+
+        expected_var = (
+            (sig**2)
+            * dt
+            * (1.0 - np.exp(-2.0 * a * t_mat))
+            / (1.0 - np.exp(-2.0 * a * dt))
+        )
+        emp_var = float(np.var(res_0.nominal_states[:, -1]))
+        self.assertAlmostEqual(emp_var, expected_var, delta=0.15 * expected_var)
+        self.assertLess(
+            float(np.mean(res_pos.real_states[:, -1])),
+            float(np.mean(res_0.real_states[:, -1])),
+        )
+
+    def test_simulate_paths_vasicek_and_cir_legs(self) -> None:
+        """Verify JarrowYildirim works with Vasicek and CIR IR models."""
+        vas_nom = VasicekModel(
+            kappa_ann=0.2,
+            theta_ann=0.035,
+            sigma_ann=0.01,
+            r0_ann=0.035,
+            discount_curve_yrs=self.tenors,
+            discount_factors=self.nom_dfs,
+        )
+        cir_real = CIRInterestRateModel(
+            kappa_ann=0.3,
+            theta_ann=0.015,
+            sigma_ann=0.04,
+            r0_ann=0.015,
+            discount_curve_yrs=self.tenors,
+            discount_factors=self.real_dfs,
+        )
+        jy_vc = JarrowYildirimModel(
+            nominal_ir_model=vas_nom,
+            real_ir_model=cir_real,
+            base_cpi=100.0,
+            cpi_vol_ann=0.03,
+            correlation_matrix=np.eye(3),
+        )
+        # Non-LGM/HW IR legs fall back to CPI-only base variance in total_variance_at
+        self.assertAlmostEqual(jy_vc.total_variance_at(2.0), (0.03**2) * 2.0)
+
+        res = jy_vc.simulate_paths(1.0, 64, 8, seed=7)
+        np.testing.assert_allclose(res.nominal_states[:, 0], 0.035)
+        np.testing.assert_allclose(res.real_states[:, 0], 0.015)
+        np.testing.assert_allclose(res.nominal_short_rates[:, 0], 0.035)
+        np.testing.assert_allclose(res.real_short_rates[:, 0], 0.015)
+        self.assertTrue(np.all(res.real_states >= 0.0))
+        self.assertTrue(np.all(res.cpi_index > 0.0))
 
 
 if __name__ == "__main__":

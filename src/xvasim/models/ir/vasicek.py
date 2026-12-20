@@ -215,3 +215,22 @@ class VasicekModel(InterestRateModel):
             r0=self.r0_ann,
             dw_matrix=dw_matrix,
         )
+
+    def initial_state(self, n_paths: int) -> np.ndarray:
+        """Return initial short rate ``r0_ann`` for all paths."""
+        return np.full(n_paths, self.r0_ann, dtype=np.float64)
+
+    def step_state(
+        self,
+        t: float,
+        dt: float,
+        state: np.ndarray,
+        dw: np.ndarray,
+        quanto_corr_vol: float = 0.0,
+    ) -> np.ndarray:
+        """Advance Vasicek short rate ``r(t)`` by ``dt`` with optional quanto drift."""
+        drift = (
+            self.kappa_ann * (self.theta_ann - state)
+            - self.sigma_ann * quanto_corr_vol
+        ) * dt
+        return np.asarray(state + drift + self.sigma_ann * dw, dtype=np.float64)

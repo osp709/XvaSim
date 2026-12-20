@@ -227,3 +227,25 @@ class HullWhite1FModel(InterestRateModel):
             )
 
         return x_paths
+
+    def step_state(
+        self,
+        t: float,
+        dt: float,
+        state: np.ndarray,
+        dw: np.ndarray,
+        quanto_corr_vol: float = 0.0,
+    ) -> np.ndarray:
+        """Advance Hull-White state ``x(t)`` by ``dt`` with optional quanto drift."""
+        a = self.a_ann
+        sig = self.sigma_ann
+        if abs(a) < 1e-12:
+            decay = 1.0
+            quanto_factor = dt
+        else:
+            decay = float(np.exp(-a * dt))
+            quanto_factor = (1.0 - decay) / a
+        return np.asarray(
+            decay * state - sig * quanto_corr_vol * quanto_factor + sig * dw,
+            dtype=np.float64,
+        )

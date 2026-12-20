@@ -1,8 +1,10 @@
 """Tests for the CIR credit and hazard rate model."""
 
 import unittest
+from unittest import mock
 
 import numpy as np
+from scipy.optimize import OptimizeResult
 
 from xvasim.models.credit.cir import CIRHazardRateModel, CIRHazardRateParams
 
@@ -65,6 +67,24 @@ class TestCIRHazardRateModel(unittest.TestCase):
         tenors = np.array([np.nan, np.nan])
         spreads = np.array([0.01, 0.02])
         with self.assertRaises(RuntimeError):
+            CIRHazardRateModel.calibrate_from_spreads(
+                credit_spreads_ann=spreads,
+                tenors_yrs=tenors,
+            )
+
+    def test_calibration_optimizer_failure_raises_runtime_error(self) -> None:
+        """Non-convergent optimizer result raises RuntimeError."""
+        tenors = np.array([0.5, 1.0, 2.0])
+        spreads = np.array([0.01, 0.015, 0.02])
+        failed = OptimizeResult(
+            x=np.array([0.1, 0.015, 0.05, 0.01]),
+            success=False,
+            message="Mock optimizer failure",
+        )
+        with (
+            mock.patch("xvasim.models.credit.cir.minimize", return_value=failed),
+            self.assertRaises(RuntimeError),
+        ):
             CIRHazardRateModel.calibrate_from_spreads(
                 credit_spreads_ann=spreads,
                 tenors_yrs=tenors,

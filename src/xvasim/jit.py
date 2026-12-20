@@ -110,9 +110,16 @@ def _cir_survival_probability_kernel(
         if t <= 0.0:
             out[i] = 1.0
             continue
+        if gamma * t > 500.0:
+            log_a = power * (
+                np.log(two_gamma / kappa_plus_gamma) + 0.5 * (kappa - gamma) * t
+            )
+            b_t = 2.0 / kappa_plus_gamma
+            out[i] = np.exp(log_a - b_t * lam0)
+            continue
         exp_gamma_t = np.exp(gamma * t)
         denom = kappa_plus_gamma * (exp_gamma_t - 1.0) + two_gamma
-        if denom <= 0.0 or np.isnan(denom) or denom != denom:
+        if denom <= 0.0 or not np.isfinite(denom):
             out[i] = 0.0
             continue
         num_a = two_gamma * np.exp(kappa_plus_gamma * t * 0.5)

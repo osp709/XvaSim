@@ -360,6 +360,8 @@ class JarrowYildirimModel(InflationModel):
 
         x_nom = np.zeros((n_paths, n_steps + 1), dtype=np.float64)
         x_real = np.zeros((n_paths, n_steps + 1), dtype=np.float64)
+        x_nom[:, 0] = self._nominal_ir.initial_state(n_paths)
+        x_real[:, 0] = self._real_ir.initial_state(n_paths)
         r_nom = np.zeros((n_paths, n_steps + 1), dtype=np.float64)
         r_real = np.zeros((n_paths, n_steps + 1), dtype=np.float64)
         ln_cpi = np.zeros((n_paths, n_steps + 1), dtype=np.float64)
@@ -367,6 +369,8 @@ class JarrowYildirimModel(InflationModel):
 
         rho_r_cpi = self._correlation_matrix[1, 2]
         vol_cpi = self._cpi_vol_ann
+        nom_is_lgm = isinstance(self._nominal_ir, LGMModel)
+        real_is_lgm = isinstance(self._real_ir, LGMModel)
 
         # Initial short rates at t=0
         r_nom[:, 0] = self._nominal_ir.short_rate(0.0, x_nom[:, 0])
@@ -391,65 +395,40 @@ class JarrowYildirimModel(InflationModel):
             dw_r = z_corr[:, 1] * sqrt_dt
             dw_cpi = z_corr[:, 2] * sqrt_dt
 
-            # Nominal state evolution
-            if isinstance(self._nominal_ir, LGMModel):
-                sig_n = self._nominal_ir.sigma_at(t)
-                kn = self._nominal_ir.kappa_ann
-                x_nom[:, step + 1] = (
-                    x_nom[:, step] - kn * x_nom[:, step] * dt + sig_n * dw_n
-                )
-            else:
-                sim_step = self._nominal_ir.simulate_paths(
-                    np.array([t, t + dt]),
-                    n_paths,
-                    rng,
-                    dw=dw_n.reshape(-1, 1),
-                )
-                x_nom[:, step + 1] = sim_step[:, -1]
-
-            # Real state evolution with quanto drift adjustment under nominal measure
-            if isinstance(self._real_ir, LGMModel):
-                sig_r = self._real_ir.sigma_at(t)
-                kr = self._real_ir.kappa_ann
-                quanto_drift = -sig_r * rho_r_cpi * vol_cpi
-                x_real[:, step + 1] = (
-                    x_real[:, step]
-                    - kr * x_real[:, step] * dt
-                    + quanto_drift * dt
-                    + sig_r * dw_r
-                )
-            else:
-                sim_step = self._real_ir.simulate_paths(
-                    np.array([t, t + dt]),
-                    n_paths,
-                    rng,
-                    dw=dw_r.reshape(-1, 1),
-                )
-                x_real[:, step + 1] = sim_step[:, -1]
+            x_nom[:, step + 1] = self._nominal_ir.step_state(
+                t, dt, x_nom[:, step], dw_n
+            )
+            x_real[:, step + 1] = self._real_ir.step_state(
+                t,
+                dt,
+                x_real[:, step],
+                dw_r,
+                quanto_corr_vol=rho_r_cpi * vol_cpi,
+            )
 
             # Compute short rates
-            df_n_t = float(self._nominal_ir.interpolate_discount_factor(t))
-            df_n_t1 = float(self._nominal_ir.interpolate_discount_factor(t + dt))
-            df_r_t = float(self._real_ir.interpolate_discount_factor(t))
-            df_r_t1 = float(self._real_ir.interpolate_discount_factor(t + dt))
-
-            fwd_n = -np.log(df_n_t1 / max(df_n_t, 1e-18)) / dt
-            fwd_r = -np.log(df_r_t1 / max(df_r_t, 1e-18)) / dt
-
-            if isinstance(self._nominal_ir, LGMModel):
-                kn = self._nominal_ir.kappa_ann
+            if nom_is_lgm:
+                nom_lgm = typing.cast(LGMModel, self._nominal_ir)
+                df_n_t = float(nom_lgm.interpolate_discount_factor(t))
+                df_n_t1 = float(nom_lgm.interpolate_discount_factor(t + dt))
+                fwd_n = -np.log(df_n_t1 / max(df_n_t, 1e-18)) / dt
+                kn = nom_lgm.kappa_ann
                 h_prime_n = np.exp(-kn * t)
-                zeta_n = self._nominal_ir.zeta(t)
+                zeta_n = nom_lgm.zeta(t)
                 r_n_step = (
                     fwd_n + h_prime_n * x_nom[:, step] + 0.5 * h_prime_n**2 * zeta_n
                 )
             else:
                 r_n_step = self._nominal_ir.short_rate(t, x_nom[:, step])
 
-            if isinstance(self._real_ir, LGMModel):
-                kr = self._real_ir.kappa_ann
+            if real_is_lgm:
+                real_lgm = typing.cast(LGMModel, self._real_ir)
+                df_r_t = float(real_lgm.interpolate_discount_factor(t))
+                df_r_t1 = float(real_lgm.interpolate_discount_factor(t + dt))
+                fwd_r = -np.log(df_r_t1 / max(df_r_t, 1e-18)) / dt
+                kr = real_lgm.kappa_ann
                 h_prime_r = np.exp(-kr * t)
-                zeta_r = self._real_ir.zeta(t)
+                zeta_r = real_lgm.zeta(t)
                 r_r_step = (
                     fwd_r + h_prime_r * x_real[:, step] + 0.5 * h_prime_r**2 * zeta_r
                 )

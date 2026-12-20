@@ -13,14 +13,21 @@ import pytest
 from tests.helpers.test_curves import get_standard_credit_curve
 from xvasim import (
     CSA,
+    CPIOptionTrade,
+    ForwardRateAgreementTrade,
     FXEuropeanOptionTrade,
     FXForwardTrade,
+    HestonFXModel,
     HullWhite1FModel,
+    InterestRateSwapTrade,
+    JarrowYildirimModel,
     LGMModel,
     OptionType,
     Portfolio,
     RandomSequenceType,
+    SwaptionTrade,
     TwoCurrencyFXModel,
+    ZeroCouponInflationSwapTrade,
     compute_portfolio_exposure,
     compute_portfolio_xva,
     simulate_portfolio_exposure,
@@ -272,6 +279,114 @@ class TestPortfolioXvaPipeline(unittest.TestCase):
         result = compute_portfolio_exposure(portfolio, sim)
         self.assertEqual(result.trade_mtm["fwd_short"].shape, (64, 11))
         self.assertEqual(result.fx_spot_paths.shape, (64, 11))
+
+    def test_multi_asset_fx_ir_inflation_netting_set_xva(self) -> None:
+        """Multi-asset FX + IR + Inflation portfolio with CSA collateral."""
+        fx_model = self._build_two_currency_model()
+        tenors = np.array([0.0, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 30.0])
+        real_dfs = np.exp(-0.01 * tenors)
+        real_ir = HullWhite1FModel(
+            a_ann=0.04,
+            sigma_ann=0.008,
+            discount_curve_yrs=tenors,
+            discount_factors=real_dfs,
+        )
+        jy = JarrowYildirimModel.from_ir_models(
+            nominal=fx_model.domestic_ir_model,
+            real=real_ir,
+            base_cpi=100.0,
+            cpi_vol_ann=0.018,
+        )
+        portfolio = Portfolio(
+            portfolio_id="multi_asset_csa",
+            trades=[
+                FXForwardTrade("fx_fwd", 200_000.0, 1.21, 3.0),
+                ForwardRateAgreementTrade("fra", 300_000.0, 0.03, 1.0, 2.0),
+                InterestRateSwapTrade("irs", 400_000.0, 0.031, tenor_yrs=4.0),
+                SwaptionTrade("swp", 250_000.0, 1.0, 2.0, 0.03),
+                ZeroCouponInflationSwapTrade("zcis", 250_000.0, 0.018, 3.0),
+                CPIOptionTrade("cpi_cap", 200_000.0, 0.02, 2.0, "call"),
+            ],
+            csa=CSA(threshold_recv=25_000.0, threshold_post=25_000.0),
+        )
+        cr_tenors, cr_spreads = get_standard_credit_curve()
+        res = compute_portfolio_xva(
+            portfolio=portfolio,
+            fx_model=fx_model,
+            ir_model=fx_model.domestic_ir_model,
+            inflation_model=jy,
+            maturity_yrs=5.0,
+            n_steps=10,
+            counterparty_credit_spreads_ann=cr_spreads,
+            own_credit_spreads_ann=cr_spreads * 0.6,
+            credit_tenors_yrs=cr_tenors,
+            n_paths=256,
+            random_type=RandomSequenceType.SOBOL,
+            seed=42,
+            collateral_rate_ann=0.001,
+        )
+        self.assertEqual(set(res["trade_mtm"]), set(portfolio.trade_ids))
+        self.assertGreater(res["cva"], 0.0)
+        self.assertGreater(res["total_xva"], 0.0)
+        self.assertNotEqual(res["colva"], 0.0)
+
+    def test_heston_fx_option_and_ir_multi_asset_xva(self) -> None:
+        """Heston stochastic-vol FX options + IR swap under CSA collateral."""
+        tenors = np.array([0.0, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 30.0])
+        dom_dfs = np.exp(-0.03 * tenors)
+        for_dfs = np.exp(-0.02 * tenors)
+        heston = HestonFXModel(
+            spot_fx=1.20,
+            v_0=0.04,
+            kappa_ann=2.0,
+            theta_ann=0.04,
+            sigma_v_ann=0.30,
+            rho=-0.5,
+            discount_curve_domestic_yrs=tenors,
+            discount_factors_domestic=dom_dfs,
+            discount_curve_foreign_yrs=tenors,
+            discount_factors_foreign=for_dfs,
+        )
+        ir_model = LGMModel(
+            kappa_ann=0.03,
+            sigma_grid_yrs=np.array([1.0, 3.0, 5.0, 10.0, 30.0]),
+            sigma_values_ann=np.array([0.010, 0.011, 0.012, 0.013, 0.012]),
+            discount_curve_yrs=tenors,
+            discount_factors=dom_dfs,
+        )
+        portfolio = Portfolio(
+            portfolio_id="heston_multi_asset",
+            trades=[
+                FXForwardTrade("fx_fwd", 250_000.0, 1.21, 3.0),
+                FXEuropeanOptionTrade("fx_call", 500_000.0, 1.18, 2.0, "call"),
+                FXEuropeanOptionTrade("fx_put", 500_000.0, 1.24, 3.5, "put"),
+                InterestRateSwapTrade("irs", 300_000.0, 0.03, tenor_yrs=4.0),
+            ],
+            csa=CSA(threshold_recv=30_000.0, threshold_post=30_000.0),
+        )
+        cr_tenors, cr_spreads = get_standard_credit_curve()
+        res = compute_portfolio_xva(
+            portfolio=portfolio,
+            fx_model=heston,
+            ir_model=ir_model,
+            maturity_yrs=4.0,
+            n_steps=8,
+            counterparty_credit_spreads_ann=cr_spreads,
+            own_credit_spreads_ann=cr_spreads * 0.6,
+            credit_tenors_yrs=cr_tenors,
+            n_paths=256,
+            random_type=RandomSequenceType.SOBOL,
+            seed=42,
+            collateral_rate_ann=0.001,
+        )
+        self.assertEqual(set(res["trade_mtm"]), set(portfolio.trade_ids))
+        self.assertGreater(res["cva"], 0.0)
+        self.assertGreater(res["total_xva"], 0.0)
+        self.assertNotEqual(res["colva"], 0.0)
+        self.assertLessEqual(
+            float(np.sum(res["collateralized_exposure"])),
+            float(np.sum(res["exposure"])) + 1e-6,
+        )
 
 
 if __name__ == "__main__":

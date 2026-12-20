@@ -8,8 +8,11 @@ from xvasim.models.fx.two_currency import (
     TwoCurrencyFXModel,
     TwoCurrencyFXParams,
 )
+from xvasim.models.ir.cir import CIRInterestRateModel
 from xvasim.models.ir.hull_white import HullWhite1FModel
 from xvasim.models.ir.lgm import LGMModel, LGMParams
+from xvasim.models.ir.two_factor_lgm import TwoFactorLGM
+from xvasim.models.ir.vasicek import VasicekModel
 from xvasim.qmc import RandomSequenceType
 
 
@@ -218,6 +221,137 @@ class TestTwoCurrencyFXModel(unittest.TestCase):
         )
         self.assertEqual(fx_spot.shape, (30, 5))
         np.testing.assert_allclose(fx_spot[:, 0], 1.10)
+
+    def test_hw_state_continuity_and_quanto_drift(self) -> None:
+        """HW1F state evolves continuously across steps and applies quanto drift."""
+        t_mat = 2.0
+        n_steps = 40
+        n_paths = 4000
+        dt = t_mat / n_steps
+        a = self.dom_model.a_ann
+        sig = self.dom_model.sigma_ann
+
+        # Zero-correlation baseline vs positive correlation for foreign quanto shift
+        mdl_zero = TwoCurrencyFXModel(
+            domestic_ir_model=self.dom_model,
+            foreign_ir_model=self.for_model,
+            spot_fx=1.15,
+            fx_vol_ann=0.20,
+            correlation_matrix=np.eye(3),
+        )
+        corr_pos = np.array(
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.8], [0.0, 0.8, 1.0]],
+            dtype=np.float64,
+        )
+        mdl_pos = TwoCurrencyFXModel(
+            domestic_ir_model=self.dom_model,
+            foreign_ir_model=self.for_model,
+            spot_fx=1.15,
+            fx_vol_ann=0.20,
+            correlation_matrix=corr_pos,
+        )
+        _, x_dom, x_for_0, _ = mdl_zero.simulate_paths(
+            t_mat, n_paths, n_steps, random_type=RandomSequenceType.SOBOL, seed=7
+        )
+        _, _, x_for_pos, _ = mdl_pos.simulate_paths(
+            t_mat, n_paths, n_steps, random_type=RandomSequenceType.SOBOL, seed=7
+        )
+
+        # Domestic OU state variance must accumulate over T=2Y, not reset every step
+        # Discrete OU sum with exp(-a*dt): sig^2 * dt * (1 - exp(-2*a*T))/(1 - exp(-2*a*dt))
+        expected_var = (
+            (sig**2)
+            * dt
+            * (1.0 - np.exp(-2.0 * a * t_mat))
+            / (1.0 - np.exp(-2.0 * a * dt))
+        )
+        emp_var = float(np.var(x_dom[:, -1]))
+        self.assertAlmostEqual(emp_var, expected_var, delta=0.15 * expected_var)
+
+        # Positive rho_{f, fx} induces negative quanto drift on x_for
+        self.assertLess(float(np.mean(x_for_pos[:, -1])), float(np.mean(x_for_0[:, -1])))
+
+    def test_simulate_paths_vasicek_cir_and_two_factor_lgm(self) -> None:
+        """Verify TwoCurrencyFXModel supports Vasicek, CIR, and TwoFactorLGM legs."""
+        vas = VasicekModel(
+            kappa_ann=0.2,
+            theta_ann=0.04,
+            sigma_ann=0.015,
+            r0_ann=0.035,
+            discount_curve_yrs=self.tenors,
+            discount_factors=self.dfs_dom,
+        )
+        cir = CIRInterestRateModel(
+            kappa_ann=0.3,
+            theta_ann=0.025,
+            sigma_ann=0.05,
+            r0_ann=0.02,
+            discount_curve_yrs=self.tenors,
+            discount_factors=self.dfs_for,
+        )
+        corr_pos = np.array(
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.7], [0.0, 0.7, 1.0]],
+            dtype=np.float64,
+        )
+        fx_vc = TwoCurrencyFXModel(
+            domestic_ir_model=vas,
+            foreign_ir_model=cir,
+            spot_fx=1.10,
+            fx_vol_ann=0.18,
+            correlation_matrix=corr_pos,
+        )
+        fx_vc_zero = TwoCurrencyFXModel(
+            domestic_ir_model=vas,
+            foreign_ir_model=cir,
+            spot_fx=1.10,
+            fx_vol_ann=0.18,
+            correlation_matrix=np.eye(3),
+        )
+        _, x_d, x_f_pos, spot_vc = fx_vc.simulate_paths(
+            1.5, 256, 12, random_type=RandomSequenceType.SOBOL, seed=11
+        )
+        _, _, x_f_0, _ = fx_vc_zero.simulate_paths(
+            1.5, 256, 12, random_type=RandomSequenceType.SOBOL, seed=11
+        )
+        # Initial states must equal r0_ann (not 0.0)
+        np.testing.assert_allclose(x_d[:, 0], 0.035)
+        np.testing.assert_allclose(x_f_pos[:, 0], 0.02)
+        self.assertTrue(np.all(x_f_pos >= 0.0))
+        self.assertTrue(np.all(spot_vc > 0.0))
+        # Quanto drift shifts foreign CIR rate downward when rho_{f, fx} > 0
+        self.assertLess(float(np.mean(x_f_pos[:, -1])), float(np.mean(x_f_0[:, -1])))
+
+        # TwoFactorLGM legs
+        tf_dom = TwoFactorLGM(
+            kappa_ann=0.03,
+            sigma_grid_yrs=np.array([5.0]),
+            sigma_values_ann=np.array([[0.008], [0.006]]),
+            discount_curve_yrs=self.tenors,
+            discount_factors=self.dfs_dom,
+        )
+        fx_tf = TwoCurrencyFXModel(
+            domestic_ir_model=tf_dom,
+            foreign_ir_model=vas,
+            spot_fx=1.20,
+            fx_vol_ann=0.12,
+            correlation_matrix=np.eye(3),
+        )
+        _, x_tf, x_v_for, spot_tf = fx_tf.simulate_paths(1.0, 64, 4, seed=5)
+        np.testing.assert_allclose(x_tf[:, 0], 0.0)
+        np.testing.assert_allclose(x_v_for[:, 0], 0.035)
+        self.assertTrue(np.all(spot_tf > 0.0))
+
+        # Zero mean-reversion HW1F branch in step_state
+        hw_zero_a = HullWhite1FModel(
+            a_ann=0.0,
+            sigma_ann=0.01,
+            discount_curve_yrs=self.tenors,
+            discount_factors=self.dfs_dom,
+        )
+        s_next = hw_zero_a.step_state(
+            0.0, 0.25, np.zeros(4), np.zeros(4), quanto_corr_vol=0.1
+        )
+        np.testing.assert_allclose(s_next, -0.01 * 0.1 * 0.25)
 
 
 if __name__ == "__main__":

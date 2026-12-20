@@ -9,7 +9,7 @@ from xvasim.models.fx.garman_kohlhagen import (
     GarmanKohlhagenFXModel,
     GarmanKohlhagenFXParams,
 )
-from xvasim.pricing_engine import OptionType
+from xvasim.pricing import OptionType
 from xvasim.qmc import RandomSequenceType
 
 

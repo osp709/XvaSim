@@ -8,7 +8,7 @@ from tests.helpers.assertions import assert_mc_within_bounds
 from xvasim.models.credit.cir import CIRHazardRateModel, CIRHazardRateParams
 from xvasim.models.ir.hull_white import HullWhite1FModel
 from xvasim.models.ir.lgm import LGMModel, LGMParams
-from xvasim.pricing_engine import (
+from xvasim.pricing import (
     benchmark_price_credit_default_swap,
     price_credit_default_swap,
 )

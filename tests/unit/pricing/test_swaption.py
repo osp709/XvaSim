@@ -7,12 +7,12 @@ import numpy as np
 from tests.helpers.assertions import assert_mc_within_bounds
 from xvasim.models.ir.hull_white import HullWhite1FModel
 from xvasim.models.ir.lgm import LGMModel, LGMParams
-from xvasim.pricing_engine import (
-    _lgm_state_moments,
+from xvasim.pricing import (
     benchmark_price_bermudan_swaption,
     benchmark_price_swaption,
     price_swaption,
 )
+from xvasim.pricing.ir import _lgm_state_moments
 from xvasim.qmc import RandomSequenceType
 
 

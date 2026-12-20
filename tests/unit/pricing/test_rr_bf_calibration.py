@@ -14,7 +14,7 @@ from xvasim.models.fx.heston import (
     convert_rr_bf_to_strikes_and_vols,
     malz_delta_smile,
 )
-from xvasim.pricing_engine import calibrate_fx_model_to_rr_bf
+from xvasim.pricing import calibrate_fx_model_to_rr_bf
 
 
 class TestRRBFCalibration(unittest.TestCase):

@@ -73,11 +73,13 @@ from .models.inflation.jarrow_yildirim import (
 from .models.ir.hull_white import HullWhite1FModel
 from .models.ir.lgm import LGMModel, LGMParams
 from .models.ir.vasicek import VasicekModel
-from .pricing_engine import (
+from .pricing.common import (
     OptionType,
-    _b_function_kernel,
     _generate_swap_schedule,
     _get_ir_model,
+)
+from .pricing.inflation import (
+    _b_function_kernel,
     _integrated_real_cpi_covariance,
     _integrated_real_rate_variance,
 )
@@ -224,7 +226,7 @@ class FXEuropeanOptionTrade:
         notional: Notional amount in foreign currency units.
         strike_fx: Option strike (domestic per foreign).
         maturity_yrs: Option expiry in years.
-        option_type: Call or put (:class:`~xvasim.pricing_engine.OptionType`
+        option_type: Call or put (:class:`~xvasim.pricing.OptionType`
             or ``"call"`` / ``"put"``).
     """
 

@@ -11,7 +11,7 @@ from xvasim.models.fx.garman_kohlhagen import GarmanKohlhagenFXModel
 from xvasim.models.inflation.black_inflation import BlackInflationModel
 from xvasim.models.ir.hull_white import HullWhite1FModel
 from xvasim.models.ir.lgm import LGMModel, LGMParams
-from xvasim.pricing_engine import (
+from xvasim.pricing import (
     OptionType,
     price_bermudan_swaption,
     price_cap_floor,

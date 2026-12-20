@@ -8,15 +8,17 @@ import numpy as np
 from tests.helpers.assertions import assert_mc_within_bounds
 from xvasim.models.ir.hull_white import HullWhite1FModel
 from xvasim.models.ir.lgm import LGMModel, LGMParams
-from xvasim.pricing_engine import (
-    _bermudan_payment_schedule,
-    _first_sign_change,
-    _lgm_forward_measure_drift,
-    _lsm_design,
-    _validate_bermudan_inputs,
+from xvasim.pricing import (
     benchmark_price_bermudan_swaption,
     price_bermudan_swaption,
 )
+from xvasim.pricing.bermudan import (
+    _bermudan_payment_schedule,
+    _lgm_forward_measure_drift,
+    _lsm_design,
+    _validate_bermudan_inputs,
+)
+from xvasim.pricing.common import _first_sign_change
 from xvasim.qmc import RandomSequenceType
 
 

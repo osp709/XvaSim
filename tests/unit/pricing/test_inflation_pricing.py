@@ -10,7 +10,7 @@ from xvasim.models.inflation.jarrow_yildirim import JarrowYildirimModel
 from xvasim.models.ir.hull_white import HullWhite1FModel
 from xvasim.models.ir.lgm import LGMModel
 from xvasim.models.ir.vasicek import VasicekModel
-from xvasim.pricing_engine import (
+from xvasim.pricing import (
     OptionType,
     benchmark_price_consumer_price_index_option,
     benchmark_price_year_on_year_inflation_swap,

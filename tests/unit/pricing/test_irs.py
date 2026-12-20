@@ -9,12 +9,14 @@ from xvasim.models.ir.cir import CIRInterestRateModel
 from xvasim.models.ir.hull_white import HullWhite1FModel
 from xvasim.models.ir.lgm import LGMModel, LGMParams
 from xvasim.models.ir.vasicek import VasicekModel
-from xvasim.pricing_engine import (
+from xvasim.pricing import (
     SwapLegType,
-    _generate_swap_schedule,
-    _parse_swap_leg_type,
     benchmark_price_interest_rate_swap,
     price_interest_rate_swap,
+)
+from xvasim.pricing.common import (
+    _generate_swap_schedule,
+    _parse_swap_leg_type,
 )
 from xvasim.qmc import RandomSequenceType
 

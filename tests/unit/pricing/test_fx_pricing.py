@@ -11,7 +11,7 @@ from xvasim.models.fx.garman_kohlhagen import GarmanKohlhagenFXModel
 from xvasim.models.fx.heston import HestonFXModel
 from xvasim.models.fx.two_currency import TwoCurrencyFXModel
 from xvasim.models.ir.hull_white import HullWhite1FModel
-from xvasim.pricing_engine import (
+from xvasim.pricing import (
     OptionType,
     benchmark_price_foreign_exchange_forward,
     benchmark_price_foreign_exchange_option,
@@ -225,7 +225,7 @@ class TestFXPricing(unittest.TestCase):
 
         with (
             mock.patch(
-                "xvasim.pricing_engine.benchmark_price_foreign_exchange_option",
+                "xvasim.pricing.fx.benchmark_price_foreign_exchange_option",
                 side_effect=RuntimeError("unexpected failure"),
             ),
             self.assertRaises(RuntimeError),

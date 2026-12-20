@@ -5,17 +5,19 @@ import unittest
 import numpy as np
 
 from xvasim.models.ir.lgm import LGMModel
-from xvasim.pricing_engine import (
+from xvasim.pricing import (
     LGMParams,
+    calibrate_ir_model_to_swaptions,
+)
+from xvasim.pricing.calibration import _swaption_price_normal
+from xvasim.pricing.common import (
     _compute_zeta,
     _interpolate_discount_factor,
-    _swaption_price_normal,
-    calibrate_ir_model_to_swaptions,
 )
 
 
 class TestLGMCalibrationEngine(unittest.TestCase):
-    """Unit tests for LGM swaption pricing and bootstrap calibration in pricing_engine."""
+    """Unit tests for LGM swaption pricing and bootstrap calibration in xvasim.pricing."""
 
     def setUp(self) -> None:
         self.tenors = np.array([0.0, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0])

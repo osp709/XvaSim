@@ -12,13 +12,9 @@ from xvasim.models.inflation.black_inflation import BlackInflationModel
 from xvasim.models.inflation.jarrow_yildirim import JarrowYildirimModel
 from xvasim.models.ir.hull_white import HullWhite1FModel
 from xvasim.models.ir.lgm import LGMParams
-from xvasim.pricing_engine import (
+from xvasim.pricing import (
     OptionType,
     SwapLegType,
-    _compute_h_function,
-    _compute_zeta,
-    _discount_path,
-    _instantaneous_forward,
     benchmark_price_consumer_price_index_option,
     benchmark_price_foreign_exchange_forward,
     benchmark_price_foreign_exchange_option,
@@ -31,6 +27,12 @@ from xvasim.pricing_engine import (
     price_interest_rate_swap,
     price_year_on_year_inflation_swap,
     price_zero_coupon_inflation_swap,
+)
+from xvasim.pricing.common import (
+    _compute_h_function,
+    _compute_zeta,
+    _discount_path,
+    _instantaneous_forward,
 )
 
 

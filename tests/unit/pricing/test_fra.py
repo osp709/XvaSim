@@ -9,7 +9,7 @@ from xvasim.models.ir.cir import CIRInterestRateModel
 from xvasim.models.ir.hull_white import HullWhite1FModel
 from xvasim.models.ir.lgm import LGMModel, LGMParams
 from xvasim.models.ir.vasicek import VasicekModel
-from xvasim.pricing_engine import (
+from xvasim.pricing import (
     benchmark_price_forward_rate_agreement,
     price_forward_rate_agreement,
 )

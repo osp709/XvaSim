@@ -19,7 +19,7 @@ Authoritative specification for `XvaSim` agentic rules, architecture, and develo
 | [`src/xvasim/models/credit/`](src/xvasim/models/credit/) | `cir.py` (`CIRHazardRateModel`). |
 | [`src/xvasim/models/fx/`](src/xvasim/models/fx/) | `two_currency.py`, `garman_kohlhagen.py`, `heston.py` (incl. `convert_rr_bf_to_strikes_and_vols`, `malz_delta_smile`). |
 | [`src/xvasim/models/inflation/`](src/xvasim/models/inflation/) | `jarrow_yildirim.py`, `black_inflation.py`. |
-| [`src/xvasim/pricing_engine.py`](src/xvasim/pricing_engine.py) | MC pricers (`price_*`), analytical benchmarks (`benchmark_price_*`), `PricingResult`, IR/FX calibration helpers. |
+| [`src/xvasim/pricing/`](src/xvasim/pricing/) | Modular pricing subpackage (`common.py`, `calibration.py`, `fx.py`, `inflation.py`, `ir.py`, `bermudan.py`, `credit.py`, `cross_currency.py`) for MC pricers (`price_*`), analytical benchmarks (`benchmark_price_*`), `PricingResult`, and IR/FX calibration. |
 | [`src/xvasim/cva_engine.py`](src/xvasim/cva_engine.py) | CIR credit calibration, exposure profiling, chunked/numexpr CVA/DVA/FVA(FCA+FBA)/KVA/MVA/COLVA, `compute_total_xva`. |
 | [`src/xvasim/portfolio.py`](src/xvasim/portfolio.py) | `Trade` protocol + 8 concrete trades, `MarketSimulation`, `simulate_market`, `CSA`, `Portfolio`, `compute_portfolio_xva`. |
 | [`src/xvasim/greeks.py`](src/xvasim/greeks.py) | Forward-mode AD (`Dual`/`Dual2` full Hessian), `compute_greeks`, `GreeksResult`. |

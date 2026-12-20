@@ -18,7 +18,7 @@ from xvasim.models.fx.two_currency import TwoCurrencyFXModel
 from xvasim.models.inflation.black_inflation import BlackInflationModel
 from xvasim.models.ir.hull_white import HullWhite1FModel
 from xvasim.models.ir.lgm import LGMModel
-from xvasim.pricing_engine import (
+from xvasim.pricing import (
     OptionType,
     price_consumer_price_index_option,
     price_cross_currency_swap,

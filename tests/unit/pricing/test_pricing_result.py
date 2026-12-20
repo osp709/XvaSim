@@ -8,7 +8,7 @@ from xvasim.models.fx.garman_kohlhagen import (
     GarmanKohlhagenFXModel,
     GarmanKohlhagenFXParams,
 )
-from xvasim.pricing_engine import (
+from xvasim.pricing import (
     OptionType,
     PricingResult,
     benchmark_price_foreign_exchange_forward,

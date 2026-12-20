@@ -42,7 +42,7 @@ XvaSim/
 │   ├── greeks.py                    # Forward-mode AD (Dual, Dual2) & compute_greeks
 │   ├── jit.py                       # Numba @njit simulation & calibration kernels
 │   ├── portfolio.py                 # Trade protocol, 8 trades, MarketSimulation, CSA, Portfolio
-│   ├── pricing_engine.py            # MC pricers (price_*), benchmarks (benchmark_price_*) & calibration
+│   ├── pricing/                     # Modular pricers (ir, bermudan, fx, inflation, credit, cross_currency, calibration, common)
 │   ├── qmc.py                       # Sobol/Halton/LHS/PRNG, QMCSequenceCache, QMCSequenceGenerator
 │   ├── utils.py                     # dates_to_years (ACT/365.25)
 │   └── models/
@@ -85,9 +85,9 @@ Register custom models via `@ModelRegistry.register(risk_factor, name)`. Constru
 | Inflation | [`JarrowYildirimModel`](src/xvasim/models/inflation/jarrow_yildirim.py) | `jarrow_yildirim`, `jy`, `two_factor_hw` | `JarrowYildirimParams` | Nominal/real IR models (`from_ir_models`), `base_cpi`, `cpi_vol_ann`, 3x3 corr |
 | Inflation | [`BlackInflationModel`](src/xvasim/models/inflation/black_inflation.py) | `black`, `black_inflation`, `lognormal` | `BlackInflationParams` | Nominal/real discount curves, `base_cpi`, `cpi_vol_ann` |
 
-### 2. Pricing Engine (`xvasim.pricing_engine`)
+### 2. Pricing Engine (`xvasim.pricing`)
 
-Monte Carlo (`price_*`) is the primary pricing interface; analytical functions (`benchmark_price_*`) validate MC convergence. All pricers return [`PricingResult`](src/xvasim/pricing_engine.py) (`dict` + attribute access: `.price`, `.std_error`, `.analytical_benchmark_price`). Enums: `OptionType` (`CALL`, `PUT`), `SwapLegType` (`FIXED`, `FLOATING`).
+Monte Carlo (`price_*`) is the primary pricing interface; analytical functions (`benchmark_price_*`) validate MC convergence. All pricers return [`PricingResult`](src/xvasim/pricing/common.py) (`dict` + attribute access: `.price`, `.std_error`, `.analytical_benchmark_price`). Enums: `OptionType` (`CALL`, `PUT`), `SwapLegType` (`FIXED`, `FLOATING`).
 
 | Instrument | Primary MC Pricer | Analytical Benchmark | `n_paths=None` | Notes |
 | :--- | :--- | :--- | :--- | :--- |

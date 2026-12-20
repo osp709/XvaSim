@@ -7,7 +7,7 @@ import numpy as np
 from tests.helpers.assertions import assert_mc_within_bounds
 from xvasim.models.fx.two_currency import TwoCurrencyFXModel
 from xvasim.models.ir.hull_white import HullWhite1FModel
-from xvasim.pricing_engine import (
+from xvasim.pricing import (
     SwapLegType,
     benchmark_price_cross_currency_swap,
     price_cross_currency_swap,

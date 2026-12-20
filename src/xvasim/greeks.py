@@ -52,12 +52,14 @@ from .portfolio import (
     ZeroCouponInflationSwapTrade,
     _option_is_call,
 )
-from .pricing_engine import (
+from .pricing.common import (
     OptionType,
-    _b_function_kernel,
     _first_sign_change,
     _generate_swap_schedule,
     _get_ir_model,
+)
+from .pricing.inflation import (
+    _b_function_kernel,
     _integrated_real_rate_variance,
     _ir_b_kernel_profile,
 )

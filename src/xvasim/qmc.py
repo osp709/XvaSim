@@ -549,9 +549,9 @@ def compare_t0_npv_fitting(
 
     Args:
         pricer_fn: A pricing function (e.g.
-            :func:`~xvasim.pricing_engine.price_interest_rate_swap`,
-            :func:`~xvasim.pricing_engine.price_cross_currency_swap`,
-            :func:`~xvasim.pricing_engine.price_foreign_exchange_option`).
+            :func:`~xvasim.pricing.price_interest_rate_swap`,
+            :func:`~xvasim.pricing.price_cross_currency_swap`,
+            :func:`~xvasim.pricing.price_foreign_exchange_option`).
         pricer_kwargs: Dictionary of pricing arguments passed to *pricer_fn*.
         methods: Tuple of sequence types to compare.
         n_paths: Number of Monte Carlo paths per simulation run.

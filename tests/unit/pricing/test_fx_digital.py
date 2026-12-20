@@ -13,7 +13,7 @@ from xvasim.models.fx.garman_kohlhagen import (
 from xvasim.models.fx.heston import HestonFXModel
 from xvasim.models.fx.two_currency import TwoCurrencyFXModel
 from xvasim.models.ir.hull_white import HullWhite1FModel
-from xvasim.pricing_engine import (
+from xvasim.pricing import (
     benchmark_price_digital_option,
     price_digital_option,
 )
@@ -397,7 +397,7 @@ class TestFXDigitalOptionPricing(unittest.TestCase):
 
         with (
             mock.patch(
-                "xvasim.pricing_engine.benchmark_price_digital_option",
+                "xvasim.pricing.fx.benchmark_price_digital_option",
                 side_effect=RuntimeError("unexpected digital failure"),
             ),
             self.assertRaises(RuntimeError),
